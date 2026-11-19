@@ -59,7 +59,7 @@ def nonlinear_dynamics(t, state):
     x, x_dot, theta, theta_dot = state
     
     # LQR state feedback: u = -K * x
-    u = float(-K @ state)
+    u = (-K @ state).item()
     u = np.clip(u, -MAX_TORQUE, MAX_TORQUE)
     
     # Full nonlinear equations of motion
