@@ -5,7 +5,7 @@ import matplotlib.pyplot as plt
 import matplotlib.animation as animation
 from matplotlib.widgets import Slider, Button
 
-# --- 1. Fixed Ball & Environment Constants ---
+# --- 1. Fixed Ball & Microcontroller Constants ---
 g = 9.81
 r_b = 0.30                  # 60 cm diameter sphere (m)
 m_b = 4.0                   # Ball mass (kg)
@@ -13,11 +13,12 @@ I_b = (2/3) * m_b * r_b**2  # Hollow sphere inertia (kg*m^2)
 l = 0.55                    # CoM height above ball center (m)
 MAX_TORQUE = 80.0           # Motor torque saturation (N*m)
 
-t_span = (0, 5.0)
-t_eval = np.linspace(0, 5.0, 250)  # 50 FPS playback
+DT_ARDUINO = 0.005          # 200 Hz Arduino control loop (5 ms)
+SIM_DURATION = 5.0          # Total simulation time (s)
+ANIM_STRIDE = 4             # Render every 4th 5ms step -> 50 FPS smooth playback
 
-# --- 2. Solver Function (Re-runs whenever a slider moves) ---
-def run_simulation(m_c, theta_0_deg, q_x, q_theta, r_val):
+# --- 2. Discrete-Time Nonlinear Solver ---
+def run_simulation(m_c, theta_0_deg, q_x, q_theta, r_val, controller_on=True, imu_noise_deg=0.15):
     I_c = m_c * l**2 * 0.4
 
     # Linearized state-space matrices
@@ -43,48 +44,72 @@ def run_simulation(m_c, theta_0_deg, q_x, q_theta, r_val):
     B[1, 0] = B_lower[0, 0]
     B[3, 0] = B_lower[1, 0]
 
-    # Solve LQR
+    # Compute LQR Gain Matrix K
     Q = np.diag([q_x, 5.0, q_theta, 40.0])
     R = np.array([[r_val]])
     P = solve_continuous_are(A, B, Q, R)
     K = np.linalg.inv(R) @ B.T @ P
 
-    # Nonlinear dynamics integration
-    def nonlinear_dynamics(t, state):
-        x, x_dot, theta, theta_dot = state
-        u = (-K @ state).item()
-        u = np.clip(u, -MAX_TORQUE, MAX_TORQUE)
+    # Step through fixed 5 ms (200 Hz) Arduino control intervals
+    rng = np.random.default_rng(42)  # Deterministic noise seed for clean comparison
+    n_steps = int(SIM_DURATION / DT_ARDUINO)
+    t_hist = np.zeros(n_steps + 1)
+    y_hist = np.zeros((4, n_steps + 1))
 
-        sin_t = np.sin(theta)
-        cos_t = np.cos(theta)
-        M_nl = np.array([
-            [m_b + m_c + I_b / (r_b**2), m_c * l * cos_t],
-            [m_c * l * cos_t,            I_c + m_c * l**2]
-        ])
-        rhs = np.array([
-            m_c * l * (theta_dot**2) * sin_t + u / r_b,
-            m_c * g * l * sin_t - u
-        ])
-        accels = np.linalg.solve(M_nl, rhs)
-        return [x_dot, accels[0], theta_dot, accels[1]]
+    state = np.array([0.0, 0.0, np.deg2rad(theta_0_deg), 0.0])
+    y_hist[:, 0] = state
 
-    # Stop early if chair completely tips over (> 60 deg)
-    def fall_event(t, state):
-        return np.deg2rad(60.0) - abs(state[2])
-    fall_event.terminal = True
+    end_idx = n_steps
+    for step in range(n_steps):
+        if controller_on:
+            # Simulate noisy IMU + wheel encoder readings
+            measured_state = state + np.array([
+                rng.normal(0.0, 0.002),                      # Encoder position noise (2 mm)
+                rng.normal(0.0, 0.01),                       # Encoder velocity noise
+                rng.normal(0.0, np.deg2rad(imu_noise_deg)),  # IMU tilt noise (deg)
+                rng.normal(0.0, np.deg2rad(imu_noise_deg * 3.0))  # Gyro rate noise
+            ])
+            u = (-K @ measured_state).item()
+            u = np.clip(u, -MAX_TORQUE, MAX_TORQUE)
+        else:
+            u = 0.0  # Open-loop free fall
 
-    x0 = [0.0, 0.0, np.deg2rad(theta_0_deg), 0.0]
-    sol = solve_ivp(nonlinear_dynamics, t_span, x0, t_eval=t_eval, events=fall_event, method='RK45')
-    return sol, K
+        # Integrate continuous physics over one 5 ms zero-order-hold window
+        def step_dynamics(t, s):
+            x, x_dot, theta, theta_dot = s
+            sin_t, cos_t = np.sin(theta), np.cos(theta)
+            M_nl = np.array([
+                [m_b + m_c + I_b / (r_b**2), m_c * l * cos_t],
+                [m_c * l * cos_t,            I_c + m_c * l**2]
+            ])
+            rhs = np.array([
+                m_c * l * (theta_dot**2) * sin_t + u / r_b,
+                m_c * g * l * sin_t - u
+            ])
+            accels = np.linalg.solve(M_nl, rhs)
+            return [x_dot, accels[0], theta_dot, accels[1]]
+
+        sol_step = solve_ivp(step_dynamics, (0.0, DT_ARDUINO), state, method='RK45')
+        state = sol_step.y[:, -1]
+        t_hist[step + 1] = (step + 1) * DT_ARDUINO
+        y_hist[:, step + 1] = state
+
+        # Stop if chair hits floor (> 65 deg)
+        if abs(state[2]) > np.deg2rad(65.0):
+            end_idx = step + 1
+            break
+
+    return t_hist[:end_idx + 1], y_hist[:, :end_idx + 1], K
 
 # Initial simulation run
 init_mc, init_theta0, init_qx, init_qtheta, init_r = 85.0, 10.0, 15.0, 400.0, 0.05
-sol, K = run_simulation(init_mc, init_theta0, init_qx, init_qtheta, init_r)
+controller_enabled = [True]
+t_sim, y_sim, K = run_simulation(init_mc, init_theta0, init_qx, init_qtheta, init_r, controller_enabled[0])
 
-# --- 3. Setup Figure & Leave Room at Bottom for Sliders ---
+# --- 3. Setup Figure & Interactive Controls ---
 fig, (ax_sim, ax_plot) = plt.subplots(1, 2, figsize=(12, 6.8))
 plt.subplots_adjust(bottom=0.33, top=0.90)
-fig.suptitle("Interactive 2D Ball-Balancing Wheelchair LQR Tuner", fontsize=13, fontweight="bold")
+fig.suptitle("2D Ball-Balancing Wheelchair: 200 Hz Discrete Arduino + IMU Noise Sim", fontsize=13, fontweight="bold")
 
 # Left Subplot: Physical Animation
 ax_sim.set_xlim(-1.2, 1.2)
@@ -106,66 +131,94 @@ time_text = ax_sim.text(0.04, 0.92, '', transform=ax_sim.transAxes, fontsize=9)
 gain_text = ax_sim.text(0.04, 0.85, f"K = {np.round(K[0], 1)}", transform=ax_sim.transAxes, fontsize=8.5, color='#1d3557')
 
 # Right Subplot: Response Curves
-line_theta, = ax_plot.plot(sol.t, np.rad2deg(sol.y[2]), label="Tilt Angle θ (deg)", color='#e63946', linewidth=2)
-line_x, = ax_plot.plot(sol.t, sol.y[0], label="Ball Position x (m)", color='#2b5c8f', linewidth=2)
+line_theta, = ax_plot.plot(t_sim, np.rad2deg(y_sim[2]), label="Tilt Angle θ (deg)", color='#e63946', linewidth=2)
+line_x, = ax_plot.plot(t_sim, y_sim[0], label="Ball Position x (m)", color='#2b5c8f', linewidth=2)
 ax_plot.axhline(15, color='gray', linestyle=':', label="15° Safety Ring")
 ax_plot.axhline(-15, color='gray', linestyle=':')
 ax_plot.axhline(0, color='black', linewidth=0.8)
-ax_plot.set_xlim(0, 5.0)
-ax_plot.set_ylim(-20, 22)
+ax_plot.set_xlim(0, SIM_DURATION)
+ax_plot.set_ylim(-25, 25)
 ax_plot.set_xlabel("Time (s)")
 ax_plot.set_ylabel("Value")
 ax_plot.legend(loc="upper right")
 ax_plot.grid(True, linestyle='--', alpha=0.5)
 cursor_line = ax_plot.axvline(0, color='green', linestyle='--')
 
-# --- 4. Create Interactive Sliders ---
-ax_mc     = plt.axes([0.18, 0.22, 0.65, 0.025])
-ax_theta0 = plt.axes([0.18, 0.18, 0.65, 0.025])
-ax_qtheta = plt.axes([0.18, 0.14, 0.65, 0.025])
-ax_qx     = plt.axes([0.18, 0.10, 0.65, 0.025])
-ax_r      = plt.axes([0.18, 0.06, 0.65, 0.025])
-ax_reset  = plt.axes([0.86, 0.06, 0.08, 0.04])
+# Sliders & Buttons
+ax_mc     = plt.axes([0.18, 0.22, 0.62, 0.025])
+ax_theta0 = plt.axes([0.18, 0.18, 0.62, 0.025])
+ax_qtheta = plt.axes([0.18, 0.14, 0.62, 0.025])
+ax_qx     = plt.axes([0.18, 0.10, 0.62, 0.025])
+ax_r      = plt.axes([0.18, 0.06, 0.62, 0.025])
+ax_toggle = plt.axes([0.83, 0.14, 0.13, 0.06])
+ax_reset  = plt.axes([0.83, 0.06, 0.13, 0.05])
 
-s_mc     = Slider(ax_mc,     'Rider+Frame Mass (kg)', 15.0, 120.0, valinit=init_mc, valstep=1.0)
-s_theta0 = Slider(ax_theta0, 'Initial Tilt θ₀ (deg)',  1.0,  22.0,  valinit=init_theta0, valstep=0.5)
+s_mc     = Slider(ax_mc,     'Rider+Frame Mass (kg)', 15.0, 120.0,  valinit=init_mc, valstep=1.0)
+s_theta0 = Slider(ax_theta0, 'Initial Tilt θ₀ (deg)',  1.0,  22.0,   valinit=init_theta0, valstep=0.5)
 s_qtheta = Slider(ax_qtheta, 'Tilt Weight Q_θ',        50.0, 1500.0, valinit=init_qtheta, valstep=25.0)
 s_qx     = Slider(ax_qx,     'Pos Weight Q_x',         1.0,  100.0,  valinit=init_qx, valstep=1.0)
 s_r      = Slider(ax_r,      'Control Cost R',         0.01, 1.0,    valinit=init_r, valstep=0.01)
-btn_reset = Button(ax_reset, 'Reset', hovercolor='0.85')
 
-current_frame = [0]
+btn_toggle = Button(ax_toggle, 'Ctrl: ON', color='#a8dadc', hovercolor='#8ecae6')
+btn_reset  = Button(ax_reset,  'Reset', hovercolor='0.85')
+
+current_step = [0]
+
+def refresh_sim():
+    global t_sim, y_sim, K
+    t_sim, y_sim, K = run_simulation(
+        s_mc.val, s_theta0.val, s_qx.val, s_qtheta.val, s_r.val, controller_enabled[0]
+    )
+    line_theta.set_data(t_sim, np.rad2deg(y_sim[2]))
+    line_x.set_data(t_sim, y_sim[0])
+    if controller_enabled[0]:
+        gain_text.set_text(f"K = {np.round(K[0], 1)}")
+    else:
+        gain_text.set_text("K = [0, 0, 0, 0] (OPEN-LOOP FREE FALL)")
+    current_step[0] = 0
+    fig.canvas.draw_idle()
 
 def on_slider_change(val):
-    global sol, K
-    sol, K = run_simulation(s_mc.val, s_theta0.val, s_qx.val, s_qtheta.val, s_r.val)
-    line_theta.set_data(sol.t, np.rad2deg(sol.y[2]))
-    line_x.set_data(sol.t, sol.y[0])
-    gain_text.set_text(f"K = {np.round(K[0], 1)}")
-    current_frame[0] = 0  # Restart animation from t=0 so you see the full recovery
-    fig.canvas.draw_idle()
+    refresh_sim()
 
 for slider in (s_mc, s_theta0, s_qtheta, s_qx, s_r):
     slider.on_changed(on_slider_change)
 
+def toggle_controller(event):
+    controller_enabled[0] = not controller_enabled[0]
+    if controller_enabled[0]:
+        btn_toggle.label.set_text('Ctrl: ON')
+        btn_toggle.color = '#a8dadc'
+    else:
+        btn_toggle.label.set_text('Ctrl: OFF (Fall)')
+        btn_toggle.color = '#f4a261'
+    refresh_sim()
+
 def reset(event):
+    controller_enabled[0] = True
+    btn_toggle.label.set_text('Ctrl: ON')
+    btn_toggle.color = '#a8dadc'
     for slider in (s_mc, s_theta0, s_qtheta, s_qx, s_r):
         slider.reset()
 
+btn_toggle.on_clicked(toggle_controller)
 btn_reset.on_clicked(reset)
 
-# --- 5. Animation Loop ---
+# --- 4. Animation Loop ---
 def update(frame):
-    idx = current_frame[0] % len(sol.t)
-    current_frame[0] += 1
+    idx = current_step[0]
+    if idx >= len(t_sim):
+        idx = 0
+        current_step[0] = 0
+    current_step[0] += ANIM_STRIDE
 
-    x = sol.y[0, idx]
-    theta = sol.y[2, idx]
-    t = sol.t[idx]
+    x = y_sim[0, idx]
+    theta = y_sim[2, idx]
+    t = t_sim[idx]
 
     bx, by = x, r_b
     ball_circle.center = (bx, by)
-    phi = x / r_b
+    phi = x / r_b  # True no-slip clockwise roll for +x
     ball_spoke.set_data([bx, bx + r_b * np.sin(phi)], [by, by + r_b * np.cos(phi)])
 
     cx = bx + (l + 0.25) * np.sin(theta)
