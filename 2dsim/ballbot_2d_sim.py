@@ -165,7 +165,7 @@ def update(frame):
 
     bx, by = x, r_b
     ball_circle.center = (bx, by)
-    phi = -x / r_b
+    phi = x / r_b
     ball_spoke.set_data([bx, bx + r_b * np.sin(phi)], [by, by + r_b * np.cos(phi)])
 
     cx = bx + (l + 0.25) * np.sin(theta)
