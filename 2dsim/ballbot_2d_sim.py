@@ -1,6 +1,5 @@
 import numpy as np
 from scipy.linalg import solve_continuous_are
-from scipy.integrate import solve_ivp
 import matplotlib.pyplot as plt
 import matplotlib.animation as animation
 from matplotlib.widgets import Slider, Button
@@ -15,25 +14,21 @@ MAX_TORQUE = 80.0           # Motor torque saturation (N*m)
 
 DT_ARDUINO = 0.005          # 200 Hz Arduino control loop (5 ms)
 SIM_DURATION = 5.0          # Total simulation time (s)
-ANIM_STRIDE = 4             # Render every 4th 5ms step -> 50 FPS playback
-
+ANIM_STRIDE = 4             # Render every 4th 5ms step -> 50 FPS
 B_VISCOUS = 4.0             # Viscous rolling & bearing drag (N*s/m)
 
-# --- 2. Discrete-Time Nonlinear Solver with Friction ---
+# --- 2. Fast Fixed-Step RK4 Solver (No solve_ivp Overhead) ---
 def run_simulation(m_c, theta_0_deg, q_x, q_theta, r_val,
                    tau_coulomb=3.5, stiction_comp=3.0,
                    controller_on=True, imu_noise_deg=0.15):
     I_c = m_c * l**2 * 0.4
+    m11_const = m_b + m_c + I_b / (r_b**2)
+    m22_const = I_c + m_c * l**2
 
-    # Linearized state-space matrices (including viscous damping B_VISCOUS)
-    m11 = m_b + m_c + I_b / (r_b**2)
-    m12 = m_c * l
-    m21 = m_c * l
-    m22 = I_c + m_c * l**2
-    M_inv = np.linalg.inv(np.array([[m11, m12], [m21, m22]]))
-
+    # Linearized state-space matrices
+    M_inv = np.linalg.inv(np.array([[m11_const, m_c * l], [m_c * l, m22_const]]))
     G_mat = np.array([[0.0, 0.0], [0.0, m_c * g * l]])
-    D_mat = np.array([[B_VISCOUS, 0.0], [0.0, 0.0]])  # Viscous damping on ball translation
+    D_mat = np.array([[B_VISCOUS, 0.0], [0.0, 0.0]])
     F_vec = np.array([[1.0 / r_b], [-1.0]])
 
     A_pos = M_inv @ G_mat
@@ -52,72 +47,65 @@ def run_simulation(m_c, theta_0_deg, q_x, q_theta, r_val,
     B[1, 0] = B_lower[0, 0]
     B[3, 0] = B_lower[1, 0]
 
-    # Compute LQR Gain Matrix K
+    # Solve LQR once
     Q = np.diag([q_x, 5.0, q_theta, 40.0])
     R = np.array([[r_val]])
     P = solve_continuous_are(A, B, Q, R)
-    K = np.linalg.inv(R) @ B.T @ P
+    K = (np.linalg.inv(R) @ B.T @ P)[0]  # 1D array of 4 gains
 
     rng = np.random.default_rng(42)
     n_steps = int(SIM_DURATION / DT_ARDUINO)
-    t_hist = np.zeros(n_steps + 1)
+    t_hist = np.linspace(0.0, SIM_DURATION, n_steps + 1)
     y_hist = np.zeros((4, n_steps + 1))
 
     state = np.array([0.0, 0.0, np.deg2rad(theta_0_deg), 0.0])
     y_hist[:, 0] = state
 
+    # Inline fast 2x2 nonlinear acceleration helper
+    def derivs(s, u):
+        x, x_dot, theta, theta_dot = s
+        sin_t, cos_t = np.sin(theta), np.cos(theta)
+        f_fric = B_VISCOUS * x_dot + (tau_coulomb / r_b) * np.tanh(x_dot / 0.015)
+
+        m12 = m_c * l * cos_t
+        rhs1 = m_c * l * (theta_dot**2) * sin_t + (u / r_b) - f_fric
+        rhs2 = m_c * g * l * sin_t - u
+
+        det = m11_const * m22_const - m12 * m12
+        x_ddot = (m22_const * rhs1 - m12 * rhs2) / det
+        theta_ddot = (-m12 * rhs1 + m11_const * rhs2) / det
+        return np.array([x_dot, x_ddot, theta_dot, theta_ddot])
+
     end_idx = n_steps
+    dt = DT_ARDUINO
+    noise_scales = np.array([0.002, 0.01, np.deg2rad(imu_noise_deg), np.deg2rad(imu_noise_deg * 3.0)])
+
     for step in range(n_steps):
         if controller_on:
-            measured_state = state + np.array([
-                rng.normal(0.0, 0.002),
-                rng.normal(0.0, 0.01),
-                rng.normal(0.0, np.deg2rad(imu_noise_deg)),
-                rng.normal(0.0, np.deg2rad(imu_noise_deg * 3.0))
-            ])
-            u = (-K @ measured_state).item()
-
-            # Feedforward static friction compensation (matches Arduino C++ logic)
+            measured = state + rng.normal(0.0, noise_scales)
+            u = -np.dot(K, measured)
             if abs(u) > 0.25:
                 u += np.sign(u) * stiction_comp
-
             u = np.clip(u, -MAX_TORQUE, MAX_TORQUE)
         else:
             u = 0.0
 
-        # Integrate continuous nonlinear physics + viscous & Coulomb friction over 5 ms
-        def step_dynamics(t, s):
-            x, x_dot, theta, theta_dot = s
-            sin_t, cos_t = np.sin(theta), np.cos(theta)
+        # Classic 4th-Order Runge-Kutta (RK4) step across 5 ms zero-order hold
+        k1 = derivs(state, u)
+        k2 = derivs(state + 0.5 * dt * k1, u)
+        k3 = derivs(state + 0.5 * dt * k2, u)
+        k4 = derivs(state + dt * k3, u)
+        state = state + (dt / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
 
-            # Smooth tanh sign approximation prevents RK45 chatter near zero velocity
-            f_coulomb = (tau_coulomb / r_b) * np.tanh(x_dot / 0.015)
-            f_viscous = B_VISCOUS * x_dot
-
-            M_nl = np.array([
-                [m_b + m_c + I_b / (r_b**2), m_c * l * cos_t],
-                [m_c * l * cos_t,            I_c + m_c * l**2]
-            ])
-            rhs = np.array([
-                m_c * l * (theta_dot**2) * sin_t + (u / r_b) - f_viscous - f_coulomb,
-                m_c * g * l * sin_t - u
-            ])
-            accels = np.linalg.solve(M_nl, rhs)
-            return [x_dot, accels[0], theta_dot, accels[1]]
-
-        sol_step = solve_ivp(step_dynamics, (0.0, DT_ARDUINO), state, method='RK45')
-        state = sol_step.y[:, -1]
-        t_hist[step + 1] = (step + 1) * DT_ARDUINO
         y_hist[:, step + 1] = state
-
         if abs(state[2]) > np.deg2rad(65.0):
             end_idx = step + 1
             break
 
     return t_hist[:end_idx + 1], y_hist[:, :end_idx + 1], K
 
-# Initial simulation parameters
-init_mc, init_theta0, init_qx, init_qtheta, init_r = 95.0, 10.0, 15.0, 400.0, 0.05
+# Initial simulation parameters (Q_x = 0 -> Lean-to-Drive / Brake-to-Stop)
+init_mc, init_theta0, init_qx, init_qtheta, init_r = 95.0, 10.0, 0.0, 400.0, 0.05
 init_coulomb, init_comp = 3.5, 3.0
 controller_enabled = [True]
 
@@ -129,9 +117,8 @@ t_sim, y_sim, K = run_simulation(
 # --- 3. Setup Figure & Interactive Sliders ---
 fig, (ax_sim, ax_plot) = plt.subplots(1, 2, figsize=(12, 7.2))
 plt.subplots_adjust(bottom=0.38, top=0.90)
-fig.suptitle("2D Ballbot: Friction Modeling & Stiction Feedforward Compensation", fontsize=13, fontweight="bold")
+fig.suptitle("2D Ballbot: Fast RK4 200 Hz Sim + Friction Compensation", fontsize=13, fontweight="bold")
 
-# Left Subplot: Physical Animation
 ax_sim.set_xlim(-1.2, 1.2)
 ax_sim.set_ylim(-0.1, 1.5)
 ax_sim.set_aspect('equal')
@@ -140,17 +127,16 @@ ax_sim.axhline(0, color='black', linewidth=2)
 ax_sim.set_xlabel("Floor Position x (m)")
 ax_sim.set_ylabel("Height (m)")
 
-ball_circle = plt.Circle((0, r_b), r_b, color='#2b5c8f', fill=True, alpha=0.85)
+ball_circle = plt.Circle((0, r_b), r_b, color='#2b5c8f', fill=True, alpha=0.85, animated=True)
 ax_sim.add_patch(ball_circle)
-ball_spoke, = ax_sim.plot([], [], color='white', linewidth=2)
-chassis_line, = ax_sim.plot([], [], color='#e63946', linewidth=5)
-com_dot, = ax_sim.plot([], [], 'ko', markersize=8)
-safety_left, = ax_sim.plot([], [], 'r--', alpha=0.4)
-safety_right, = ax_sim.plot([], [], 'r--', alpha=0.4)
-time_text = ax_sim.text(0.04, 0.92, '', transform=ax_sim.transAxes, fontsize=9)
-gain_text = ax_sim.text(0.04, 0.85, f"K = {np.round(K[0], 1)}", transform=ax_sim.transAxes, fontsize=8.5, color='#1d3557')
+ball_spoke, = ax_sim.plot([], [], color='white', linewidth=2, animated=True)
+chassis_line, = ax_sim.plot([], [], color='#e63946', linewidth=5, animated=True)
+com_dot, = ax_sim.plot([], [], 'ko', markersize=8, animated=True)
+safety_left, = ax_sim.plot([], [], 'r--', alpha=0.4, animated=True)
+safety_right, = ax_sim.plot([], [], 'r--', alpha=0.4, animated=True)
+time_text = ax_sim.text(0.04, 0.92, '', transform=ax_sim.transAxes, fontsize=9, animated=True)
+gain_text = ax_sim.text(0.04, 0.85, f"K = {np.round(K, 1)}", transform=ax_sim.transAxes, fontsize=8.5, color='#1d3557')
 
-# Right Subplot: Response Curves
 line_theta, = ax_plot.plot(t_sim, np.rad2deg(y_sim[2]), label="Tilt Angle θ (deg)", color='#e63946', linewidth=2)
 line_x, = ax_plot.plot(t_sim, y_sim[0], label="Ball Position x (m)", color='#2b5c8f', linewidth=2)
 ax_plot.axhline(15, color='gray', linestyle=':', label="15° Safety Ring")
@@ -162,7 +148,7 @@ ax_plot.set_xlabel("Time (s)")
 ax_plot.set_ylabel("Value")
 ax_plot.legend(loc="upper right")
 ax_plot.grid(True, linestyle='--', alpha=0.5)
-cursor_line = ax_plot.axvline(0, color='green', linestyle='--')
+cursor_line = ax_plot.axvline(0, color='green', linestyle='--', animated=True)
 
 # Sliders & Buttons
 ax_mc      = plt.axes([0.20, 0.28, 0.58, 0.022])
@@ -197,12 +183,9 @@ def refresh_sim():
     )
     line_theta.set_data(t_sim, np.rad2deg(y_sim[2]))
     line_x.set_data(t_sim, y_sim[0])
-    if controller_enabled[0]:
-        gain_text.set_text(f"K = {np.round(K[0], 1)}")
-    else:
-        gain_text.set_text("K = [0, 0, 0, 0] (OPEN-LOOP FREE FALL)")
+    gain_text.set_text(f"K = {np.round(K, 1)}" if controller_enabled[0] else "K = [0, 0, 0, 0] (FREE FALL)")
     current_step[0] = 0
-    fig.canvas.draw_idle()
+    fig.canvas.draw()  # Full redraw only when slider/button changes
 
 for slider in (s_mc, s_theta0, s_qtheta, s_qx, s_r, s_coulomb, s_comp):
     slider.on_changed(lambda val: refresh_sim())
@@ -223,7 +206,7 @@ def reset(event):
 btn_toggle.on_clicked(toggle_controller)
 btn_reset.on_clicked(reset)
 
-# --- 4. Animation Loop ---
+# --- 4. Blitted 50 FPS Animation Loop ---
 def update(frame):
     idx = current_step[0]
     if idx >= len(t_sim):
@@ -256,5 +239,5 @@ def update(frame):
     cursor_line.set_xdata([t, t])
     return ball_circle, ball_spoke, chassis_line, com_dot, safety_left, safety_right, time_text, cursor_line
 
-ani = animation.FuncAnimation(fig, update, interval=20, blit=False, cache_frame_data=False)
+ani = animation.FuncAnimation(fig, update, interval=20, blit=True, cache_frame_data=False)
 plt.show()
