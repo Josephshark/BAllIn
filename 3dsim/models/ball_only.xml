@@ -1,0 +1,26 @@
+<mujoco model="ball_only">
+  <option timestep="0.002" gravity="0 0 -9.81"/>
+
+  <visual>
+    <headlight ambient="0.4 0.4 0.4" diffuse="0.7 0.7 0.7"/>
+  </visual>
+
+  <worldbody>
+    <light pos="0 0 4" dir="0 0 -1"/>
+    <geom name="floor" type="plane" size="5 5 0.1" condim="3"
+          friction="1.0 0.005 0.0001" rgba="0.82 0.84 0.87 1"/>
+
+    <body name="ball" pos="0 0 0.30">
+      <freejoint name="ball_free"/>
+      <geom name="ball_geom" type="sphere" size="0.30" mass="3.5"
+            condim="3" friction="1.0 0.005 0.0001"
+            rgba="0.20 0.55 0.90 1"/>
+      <site name="ball_center" pos="0 0 0" size="0.02"/>
+    </body>
+  </worldbody>
+
+  <sensor>
+    <framepos name="ball_pos" objtype="site" objname="ball_center"/>
+    <framequat name="ball_quat" objtype="site" objname="ball_center"/>
+  </sensor>
+</mujoco>
