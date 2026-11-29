@@ -7,13 +7,13 @@
 
   <worldbody>
     <light pos="0 0 4" dir="0 0 -1"/>
-    <geom name="floor" type="plane" size="5 5 0.1" condim="3"
-          friction="1.0 0.005 0.0001" rgba="0.82 0.84 0.87 1"/>
+    <geom name="floor" type="plane" size="5 5 0.1" condim="6"
+          friction="1.0 0.015 0.005" rgba="0.82 0.84 0.87 1"/>
 
     <body name="ball" pos="0 0 0.30">
       <freejoint name="ball_free"/>
-      <geom name="ball_geom" type="sphere" size="0.30" mass="3.5"
-            condim="3" friction="1.0 0.005 0.0001"
+      <geom name="ball_geom" type="sphere" size="0.30" mass="13.0"
+            condim="6" friction="1.0 0.015 0.005"
             rgba="0.20 0.55 0.90 1"/>
       <site name="ball_center" pos="0 0 0" size="0.02"/>
     </body>
