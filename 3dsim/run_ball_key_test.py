@@ -12,8 +12,12 @@ model = mujoco.MjModel.from_xml_path(str(MODEL_PATH))
 data = mujoco.MjData(model)
 ball_body_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "ball")
 
-FORCE_MAG = 15.0   # N for held movement keys
-TORQUE_MAG = 3.0   # N*m for held yaw/spin keys
+FORCE_MAG = 15.0     # N for held movement keys
+TORQUE_MAG = 3.0     # N*m for held yaw/spin keys
+YAW_RATE = 1.8       # rad/s heading turn rate when holding q/e
+CAM_DISTANCE = 2.2   # meters behind ball
+CAM_ELEVATION = -22  # degrees downward pitch
+
 MOVE_KEYS = {"u", "h", "j", "k", "q", "e"}
 
 lock = threading.Lock()
@@ -23,6 +27,8 @@ state = {
     "offset": np.zeros(3, dtype=np.float64),
     "pulse_until": 0.0,
     "keys_held": set(),
+    "yaw": 0.0,
+    "follow_cam": True,
     "reset": False,
 }
 
@@ -34,22 +40,41 @@ presets = {
 }
 
 
-def keys_to_ft(keys_held: set[str]) -> tuple[np.ndarray, np.ndarray]:
-    f = np.zeros(3, dtype=np.float64)
-    t = np.zeros(3, dtype=np.float64)
-    if "u" in keys_held:
-        f[1] += FORCE_MAG
-    if "j" in keys_held:
-        f[1] -= FORCE_MAG
-    if "h" in keys_held:
-        f[0] -= FORCE_MAG
-    if "k" in keys_held:
-        f[0] += FORCE_MAG
+def keys_to_ft(keys_held: set[str], yaw: float, dt_sim: float) -> tuple[np.ndarray, np.ndarray, float]:
+    new_yaw = yaw
     if "q" in keys_held:
-        t[2] += TORQUE_MAG
+        new_yaw += YAW_RATE * dt_sim
     if "e" in keys_held:
-        t[2] -= TORQUE_MAG
-    return f, t
+        new_yaw -= YAW_RATE * dt_sim
+
+    # Body/heading frame: u = -X, j = +X, h = -Y, k = +Y
+    f_body = np.zeros(3, dtype=np.float64)
+    if "u" in keys_held:
+        f_body[0] -= FORCE_MAG
+    if "j" in keys_held:
+        f_body[0] += FORCE_MAG
+    if "h" in keys_held:
+        f_body[1] -= FORCE_MAG
+    if "k" in keys_held:
+        f_body[1] += FORCE_MAG
+
+    c, s = np.cos(new_yaw), np.sin(new_yaw)
+    f_world = np.array(
+        [
+            c * f_body[0] - s * f_body[1],
+            s * f_body[0] + c * f_body[1],
+            0.0,
+        ],
+        dtype=np.float64,
+    )
+
+    t_world = np.zeros(3, dtype=np.float64)
+    if "q" in keys_held:
+        t_world[2] += TORQUE_MAG
+    if "e" in keys_held:
+        t_world[2] -= TORQUE_MAG
+
+    return f_world, t_world, new_yaw
 
 
 def on_press(key):
@@ -60,6 +85,9 @@ def on_press(key):
     with lock:
         if ch == "x":
             state["reset"] = True
+        elif ch == "c":
+            state["follow_cam"] = not state["follow_cam"]
+            print(f"[CAM FOLLOW] {state['follow_cam']}")
         elif ch in MOVE_KEYS:
             state["keys_held"].add(ch)
 
@@ -75,10 +103,11 @@ def on_release(key):
 
 def input_worker():
     print("\n--- Controls ---")
-    print("  Hold u/j       -> +Y / -Y force")
-    print("  Hold h/k       -> -X / +X force")
-    print("  Hold q/e       -> +/-Z yaw torque (left/right)")
-    print("  Press x        -> reset ball")
+    print("  Hold u/j       -> -X / +X force (heading frame)")
+    print("  Hold h/k       -> -Y / +Y force (heading frame)")
+    print("  Hold q/e       -> +/-Z yaw torque & rotate heading/camera")
+    print("  Press c        -> toggle chase camera follow")
+    print("  Press x        -> reset ball & yaw")
     print("  f x y z / t x y z / center|top|front|side -> terminal commands")
     print("----------------\n")
 
@@ -94,6 +123,9 @@ def input_worker():
             if cmd[0] in {"reset", "x"}:
                 state["reset"] = True
                 print("[RESET]")
+            elif cmd[0] == "cam":
+                state["follow_cam"] = not state["follow_cam"]
+                print(f"[CAM FOLLOW] {state['follow_cam']}")
             elif cmd[0] in presets:
                 state["offset"] = presets[cmd[0]].copy()
                 print(f"[POINT] {cmd[0]} -> {state['offset']}")
@@ -118,7 +150,7 @@ def input_worker():
                 except ValueError:
                     print("Invalid numbers. Example: t 0 5 0")
             else:
-                print("Unknown command. Try: 'f 15 0 0', 't 0 5 0', 'top', or 'x'")
+                print("Unknown command. Try: 'f 15 0 0', 't 0 5 0', 'top', 'cam', or 'x'")
 
 
 listener = keyboard.Listener(on_press=on_press, on_release=on_release)
@@ -128,6 +160,7 @@ threading.Thread(target=input_worker, daemon=True).start()
 with mujoco.viewer.launch_passive(model, data) as viewer:
     while viewer.is_running():
         t0 = time.perf_counter()
+        dt_sim = model.opt.timestep
 
         with lock:
             if state["reset"]:
@@ -136,10 +169,15 @@ with mujoco.viewer.launch_passive(model, data) as viewer:
                 state["torque"][:] = 0.0
                 state["pulse_until"] = 0.0
                 state["keys_held"].clear()
+                state["yaw"] = 0.0
                 state["reset"] = False
 
+            f_key, t_key, new_yaw = keys_to_ft(state["keys_held"], state["yaw"], dt_sim)
+            state["yaw"] = new_yaw
+            yaw = state["yaw"]
+            follow_cam = state["follow_cam"]
+
             now = time.perf_counter()
-            f_key, t_key = keys_to_ft(state["keys_held"])
             if now < state["pulse_until"]:
                 f_now = f_key + state["force"]
                 t_now = t_key + state["torque"]
@@ -163,9 +201,16 @@ with mujoco.viewer.launch_passive(model, data) as viewer:
             )
 
         mujoco.mj_step(model, data)
+
+        if follow_cam:
+            viewer.cam.lookat[:] = data.xpos[ball_body_id]
+            viewer.cam.distance = CAM_DISTANCE
+            viewer.cam.elevation = CAM_ELEVATION
+            viewer.cam.azimuth = np.degrees(yaw) + 180.0
+
         viewer.sync()
 
-        dt = model.opt.timestep - (time.perf_counter() - t0)
+        dt = dt_sim - (time.perf_counter() - t0)
         if dt > 0:
             time.sleep(dt)
 
