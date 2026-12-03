@@ -6,17 +6,19 @@ import mujoco.viewer
 import numpy as np
 from pynput import keyboard
 
-MODEL_PATH = Path(__file__).resolve().parent / "models" / "ball_only.xml"
+MODEL_PATH = Path(__file__).resolve().parent / "models" / "ball_stage1.xml"
 
 model = mujoco.MjModel.from_xml_path(str(MODEL_PATH))
 data = mujoco.MjData(model)
 ball_body_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "ball")
+if ball_body_id < 0:
+    raise ValueError("Body 'ball' not found in MJCF model.")
 
 # --- Adjustable Omni-Wheel Geometry Parameters ---
 BALL_RADIUS = 0.30                  # m (60 cm diameter ball)
 WHEEL_RADIUS = 0.06                 # m (omni-wheel radius)
 AZIMUTHS_DEG = (0.0, 120.0, 240.0)  # deg around +Z
-TILT_DEG = 15.0                     # upward tilt angle of wheels (deg)
+TILT_DEG = 15.0                     # upward/downward tilt of wheel axle (deg)
 CONTACT_ELEV_DEG = 15.0             # elevation of contact above equator (deg)
 DRIVE_SIGNS = (1.0, 1.0, 1.0)       # flip to -1.0 for any reversed motor
 
@@ -29,31 +31,65 @@ CAM_ELEVATION = -22  # degrees downward pitch
 MOVE_KEYS = {"u", "h", "j", "k", "q", "e"}
 
 
-def build_omni_geometry(
+def build_omni_geometry_from_angles(
     ball_radius: float,
     azimuths_deg: tuple[float, float, float],
     tilt_deg: float,
     contact_elev_deg: float,
     drive_signs: tuple[float, float, float],
 ):
-    alpha = np.deg2rad(tilt_deg)
-    elev = np.deg2rad(contact_elev_deg)
-    r_list, d_list = [], []
+    alpha = np.deg2rad(tilt_deg)        # upward/downward tilt of wheel axle (deg)
+    elev = np.deg2rad(contact_elev_deg) # contact elevation above equator (deg)
+    u_z = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    r_list, d_list, a_list = [], [], []
 
     for phi_deg, sgn in zip(azimuths_deg, drive_signs):
         phi = np.deg2rad(phi_deg)
         u_r = np.array([np.cos(phi), np.sin(phi), 0.0], dtype=np.float64)
         u_t = np.array([-np.sin(phi), np.cos(phi), 0.0], dtype=np.float64)
-        u_z = np.array([0.0, 0.0, 1.0], dtype=np.float64)
 
-        r_i = ball_radius * (np.cos(elev) * u_r + np.sin(elev) * u_z)
-        d_raw = sgn * (np.cos(alpha) * u_t + np.sin(alpha) * np.cross(u_z, u_t))
-        d_hat = d_raw / np.linalg.norm(d_raw)
+        # Contact point on ball surface
+        r_hat = np.cos(elev) * u_r + np.sin(elev) * u_z
+        r_hat /= np.linalg.norm(r_hat)
+        r_i = ball_radius * r_hat
+
+        # Wheel spin axis: horizontal tangent u_t tilted toward +Z/-Z by `alpha`
+        a_raw = np.cos(alpha) * u_t + np.sin(alpha) * u_z
+        a_hat = a_raw / np.linalg.norm(a_raw)
+
+        # Traction direction tangent to ball surface (perpendicular to spin axis & radial)
+        t_raw = sgn * np.cross(a_hat, r_hat)
+        t_hat = t_raw / np.linalg.norm(t_raw)
 
         r_list.append(r_i)
-        d_list.append(d_hat)
+        d_list.append(t_hat)
+        a_list.append(a_hat)
 
-    return np.array(r_list), np.array(d_list)
+    return (
+        np.array(r_list, dtype=np.float64),
+        np.array(d_list, dtype=np.float64),
+        np.array(a_list, dtype=np.float64),
+    )
+
+
+def build_omni_geometry_from_vectors(
+    r_vecs: np.ndarray,
+    a_vecs: np.ndarray,
+    drive_signs: tuple[float, float, float],
+):
+    """Build contact offsets, traction unit vectors, and normalized spin axes from FreeCAD vectors (in meters)."""
+    r_arr = np.asarray(r_vecs, dtype=np.float64)
+    a_arr = np.asarray(a_vecs, dtype=np.float64)
+    d_list, a_list = [], []
+
+    for i in range(3):
+        r_hat = r_arr[i] / np.linalg.norm(r_arr[i])
+        a_hat = a_arr[i] / np.linalg.norm(a_arr[i])
+        t_raw = drive_signs[i] * np.cross(a_hat, r_hat)
+        d_list.append(t_raw / np.linalg.norm(t_raw))
+        a_list.append(a_hat)
+
+    return r_arr, np.array(d_list, dtype=np.float64), np.array(a_list, dtype=np.float64)
 
 
 def rotate_xy(vecs: np.ndarray, yaw: float) -> np.ndarray:
@@ -62,9 +98,73 @@ def rotate_xy(vecs: np.ndarray, yaw: float) -> np.ndarray:
     return vecs @ rot.T
 
 
-R_CONTACTS, D_HATS = build_omni_geometry(
+def draw_wheel_viz(viewer, ball_pos, r_world, d_world, a_world, f_vecs):
+    scn = viewer.user_scn
+    scn.ngeom = 0
+    max_geoms = scn.maxgeom
+
+    def add_line(p0, p1, radius, rgba):
+        if scn.ngeom >= max_geoms:
+            return
+        g = scn.geoms[scn.ngeom]
+        mujoco.mjv_initGeom(
+            g,
+            mujoco.mjtGeom.mjGEOM_CAPSULE,
+            np.zeros(3, dtype=np.float64),
+            np.zeros(3, dtype=np.float64),
+            np.eye(3, dtype=np.float64).flatten(),
+            np.asarray(rgba, dtype=np.float64),
+        )
+        mujoco.mjv_connector(
+            g,
+            mujoco.mjtGeom.mjGEOM_CAPSULE,
+            radius,
+            np.asarray(p0, dtype=np.float64),
+            np.asarray(p1, dtype=np.float64),
+        )
+        scn.ngeom += 1
+
+    def add_dot(pos, radius, rgba):
+        if scn.ngeom >= max_geoms:
+            return
+        g = scn.geoms[scn.ngeom]
+        mat = np.eye(3, dtype=np.float64).flatten()
+        mujoco.mjv_initGeom(
+            g,
+            mujoco.mjtGeom.mjGEOM_SPHERE,
+            np.array([radius, 0.0, 0.0], dtype=np.float64),
+            np.asarray(pos, dtype=np.float64),
+            mat,
+            np.asarray(rgba, dtype=np.float64),
+        )
+        scn.ngeom += 1
+
+    for i in range(3):
+        pt = ball_pos + r_world[i]
+        r_hat_i = r_world[i] / np.linalg.norm(r_world[i])
+        hub_pt = ball_pos + r_world[i] + WHEEL_RADIUS * r_hat_i
+
+        # Cyan dot: wheel contact point
+        add_dot(pt, 0.012, [0.1, 0.9, 1.0, 0.95])
+        # Magenta rod: wheel axle / spin axis
+        add_line(hub_pt - 0.06 * a_world[i], hub_pt + 0.06 * a_world[i], 0.005, [0.85, 0.3, 0.95, 0.95])
+        # Green rod: wheel traction/drive direction
+        add_line(pt, pt + 0.12 * d_world[i], 0.005, [0.2, 0.95, 0.3, 0.9])
+        # Amber rod: active motor traction force vector
+        if np.linalg.norm(f_vecs[i]) > 1e-6:
+            f_dir = f_vecs[i] / np.linalg.norm(f_vecs[i])
+            arrow_len = np.clip(0.08 + 0.02 * np.linalg.norm(f_vecs[i]), 0.08, 0.35)
+            add_line(pt, pt + arrow_len * f_dir, 0.008, [1.0, 0.65, 0.1, 1.0])
+
+
+# --- Startup call ---
+R_CONTACTS, D_HATS, A_HATS = build_omni_geometry_from_angles(
     BALL_RADIUS, AZIMUTHS_DEG, TILT_DEG, CONTACT_ELEV_DEG, DRIVE_SIGNS
 )
+
+print("R_CONTACTS (m):\n", np.round(R_CONTACTS, 4))
+print("D_HATS (unit):\n", np.round(D_HATS, 4))
+print("A_HATS (unit):\n", np.round(A_HATS, 4))
 
 lock = threading.Lock()
 state = {
@@ -253,15 +353,19 @@ with mujoco.viewer.launch_passive(model, data) as viewer:
                 model, data, f_now, t_now, app_pt, ball_body_id, data.qfrc_applied
             )
 
-        # Apply 3 omni-wheel contact forces rotated by current heading yaw
+        # Compute 3 omni-wheel contact forces rotated by current heading yaw
+        r_world = rotate_xy(R_CONTACTS, yaw)
+        d_world = rotate_xy(D_HATS, yaw)
+        a_world = rotate_xy(A_HATS, yaw)
+        f_mags = tau_m / max(WHEEL_RADIUS, 1e-6)
+        f_applied_list = [np.zeros(3, dtype=np.float64) for _ in range(3)]
+
         if np.any(tau_m):
-            r_world = rotate_xy(R_CONTACTS, yaw)
-            d_world = rotate_xy(D_HATS, yaw)
-            f_mags = tau_m / max(WHEEL_RADIUS, 1e-6)
             for i in range(3):
                 if f_mags[i] != 0.0:
                     app_pt_i = np.asarray(data.xpos[ball_body_id] + r_world[i], dtype=np.float64)
                     f_i = f_mags[i] * d_world[i]
+                    f_applied_list[i] = f_i
                     mujoco.mj_applyFT(
                         model,
                         data,
@@ -273,6 +377,8 @@ with mujoco.viewer.launch_passive(model, data) as viewer:
                     )
 
         mujoco.mj_step(model, data)
+
+        draw_wheel_viz(viewer, data.xpos[ball_body_id], r_world, d_world, a_world, f_applied_list)
 
         if follow_cam:
             viewer.cam.lookat[:] = data.xpos[ball_body_id]

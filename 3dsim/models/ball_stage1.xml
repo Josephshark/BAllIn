@@ -1,0 +1,42 @@
+<mujoco model="ball_stage1">
+  <option timestep="0.002" gravity="0 0 -9.81"/>
+
+  <worldbody>
+    <light pos="0 0 3" dir="0 0 -1"/>
+    <geom name="floor" type="plane" size="5 5 0.1" rgba="0.8 0.8 0.8 1"/>
+
+    <!-- Platform/frame held fixed for Stage 1 geometry & wrench verification -->
+    <body name="frame" pos="0 0 0.30">
+      <!-- Top plate raised to z=0.28 so it clears the 15 cm diameter wheels -->
+      <geom name="frame_base" type="cylinder" size="0.34 0.015" pos="0 0 0.30"
+            rgba="0.5 0.55 0.65 0.35" contype="0" conaffinity="0" mass="0"/>
+
+      <!-- Wheel 0 (0 deg: 15 cm diameter -> radius 0.075 m) -->
+      <body name="wheel_0" pos="0.28125 0.16238 0.1875000">
+        <geom type="cylinder" size="0.075 0.015" zaxis="-0.0601 0.9713 -0.2303"
+              rgba="0.3 0.75 0.95 0.8" contype="0" conaffinity="0" mass="0"/>
+        <site name="wheel_0_contact" pos="-0.075 0 0" size="0.008" rgba="0.1 0.9 1.0 1"/>
+      </body>
+
+      <!-- Wheel 1 (+120 deg around Z) -->
+      <body name="wheel_1" pos="-0.28125 0.16238 0.1875000">
+        <geom type="cylinder" size="0.075 0.015" zaxis="-0.81112 -0.53770 -0.23030"
+              rgba="0.3 0.75 0.95 0.8" contype="0" conaffinity="0" mass="0"/>
+        <site name="wheel_1_contact" pos="-0.075 0 0" size="0.008" rgba="0.1 0.9 1.0 1"/>
+      </body>
+
+      <!-- Wheel 2 (+240 deg around Z) -->
+      <body name="wheel_2" pos="0.00000 -0.32476 0.1875000">
+        <geom type="cylinder" size="0.075 0.015" zaxis="0.87122 -0.43360 -0.23030"
+              rgba="0.3 0.75 0.95 0.8" contype="0" conaffinity="0" mass="0"/>
+        <site name="wheel_2_contact" pos="-0.075 0 0" size="0.008" rgba="0.1 0.9 1.0 1"/>
+      </body>
+    </body>
+
+    <body name="ball" pos="0 0 0.30">
+      <freejoint name="ball_joint"/>
+      <geom name="ball_geom" type="sphere" size="0.30" mass="13.0"
+            rgba="0.25 0.55 0.9 0.85" friction="0.8 0.005 0.0001"/>
+    </body>
+  </worldbody>
+</mujoco>
