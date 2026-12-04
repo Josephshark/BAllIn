@@ -16,11 +16,16 @@ if ball_body_id < 0:
 
 # --- Adjustable Omni-Wheel Geometry Parameters ---
 BALL_RADIUS = 0.30                  # m (60 cm diameter ball)
-WHEEL_RADIUS = 0.06                 # m (omni-wheel radius)
-AZIMUTHS_DEG = (0.0, 120.0, 240.0)  # deg around +Z
-TILT_DEG = 15.0                     # upward/downward tilt of wheel axle (deg)
-CONTACT_ELEV_DEG = 15.0             # elevation of contact above equator (deg)
+WHEEL_RADIUS = 0.075                # m (15 cm diameter omni-wheel -> 0.075 m radius)
+AZIMUTHS_DEG = (35.0, 155.0, 275.0) # deg around +Z
+TILT_DEG = -30.0                    # upward/downward tilt of wheel axle (deg)
+CONTACT_ELEV_DEG = 30.0             # elevation of contact above equator (deg)
 DRIVE_SIGNS = (1.0, 1.0, 1.0)       # flip to -1.0 for any reversed motor
+
+# --- Passive Wheel / Drivetrain Resistance (N / (m/s)) ---
+# Models motor back-EMF + gearbox viscous drag along wheel roll & passive roller drag
+B_DRIVE = 12.0   # resistance along each wheel's traction direction
+B_ROLLER = 2.0   # passive lateral/roller drag tangent to sphere
 
 FORCE_MAG = 15.0     # N for held movement keys
 TORQUE_MAG = 3.0     # N*m for held yaw/spin keys
@@ -150,7 +155,7 @@ def draw_wheel_viz(viewer, ball_pos, r_world, d_world, a_world, f_vecs):
         add_line(hub_pt - 0.06 * a_world[i], hub_pt + 0.06 * a_world[i], 0.005, [0.85, 0.3, 0.95, 0.95])
         # Green rod: wheel traction/drive direction
         add_line(pt, pt + 0.12 * d_world[i], 0.005, [0.2, 0.95, 0.3, 0.9])
-        # Amber rod: active motor traction force vector
+        # Amber rod: net contact traction + drag force vector
         if np.linalg.norm(f_vecs[i]) > 1e-6:
             f_dir = f_vecs[i] / np.linalg.norm(f_vecs[i])
             arrow_len = np.clip(0.08 + 0.02 * np.linalg.norm(f_vecs[i]), 0.08, 0.35)
@@ -345,6 +350,8 @@ with mujoco.viewer.launch_passive(model, data) as viewer:
 
         data.xfrc_applied[:] = 0.0
         data.qfrc_applied[:] = 0.0
+        if model.nu >= 3:
+            data.ctrl[:3] = 0.0
 
         # Apply direct key/terminal force & torque if active
         if np.any(f_now) or np.any(t_now):
@@ -360,21 +367,40 @@ with mujoco.viewer.launch_passive(model, data) as viewer:
         f_mags = tau_m / max(WHEEL_RADIUS, 1e-6)
         f_applied_list = [np.zeros(3, dtype=np.float64) for _ in range(3)]
 
-        if np.any(tau_m):
+        # Send commanded motor torques to wheel actuators if present in XML
+        if model.nu >= 3:
             for i in range(3):
-                if f_mags[i] != 0.0:
-                    app_pt_i = np.asarray(data.xpos[ball_body_id] + r_world[i], dtype=np.float64)
-                    f_i = f_mags[i] * d_world[i]
-                    f_applied_list[i] = f_i
-                    mujoco.mj_applyFT(
-                        model,
-                        data,
-                        f_i,
-                        np.zeros(3, dtype=np.float64),
-                        app_pt_i,
-                        ball_body_id,
-                        data.qfrc_applied,
-                    )
+                data.ctrl[i] = DRIVE_SIGNS[i] * tau_m[i]
+
+        # Ball linear & angular velocity in world frame: cvel = [ang_vel (3), lin_vel (3)]
+        omega_b = data.cvel[ball_body_id, :3]
+        v_b = data.cvel[ball_body_id, 3:]
+
+        for i in range(3):
+            # Surface velocity of ball at contact point i
+            v_surf_i = v_b + np.cross(omega_b, r_world[i])
+
+            # Decompose surface velocity along wheel drive axis and passive roller tangent
+            v_drive = np.dot(v_surf_i, d_world[i])
+            v_lat_vec = v_surf_i - v_drive * d_world[i]
+
+            # Active traction force + passive drivetrain/roller drag
+            f_drive_i = f_mags[i] * d_world[i]
+            f_drag_i = -B_DRIVE * v_drive * d_world[i] - B_ROLLER * v_lat_vec
+            f_total_i = f_drive_i + f_drag_i
+            f_applied_list[i] = f_total_i
+
+            if np.linalg.norm(f_total_i) > 1e-9:
+                app_pt_i = np.asarray(data.xpos[ball_body_id] + r_world[i], dtype=np.float64)
+                mujoco.mj_applyFT(
+                    model,
+                    data,
+                    f_total_i,
+                    np.zeros(3, dtype=np.float64),
+                    app_pt_i,
+                    ball_body_id,
+                    data.qfrc_applied,
+                )
 
         mujoco.mj_step(model, data)
 
