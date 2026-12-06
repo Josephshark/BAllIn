@@ -1,0 +1,659 @@
+import math
+from pathlib import Path
+import queue
+import threading
+import time
+import matplotlib.pyplot as plt
+import mujoco
+import mujoco.viewer
+import numpy as np
+
+XML_PATH = str(Path(__file__).resolve().parent / "models" / "ball_stage2.xml")
+
+# --- Geometry & Drivetrain Parameters ---
+BALL_RADIUS = 0.30
+WHEEL_RADIUS = 0.075
+AZIMUTHS_DEG = (35.0, 155.0, 275.0)
+TILT_DEG = -30.0
+CONTACT_ELEV_DEG = 30.0
+DRIVE_SIGNS = (1.0, 1.0, 1.0)
+
+# --- M8325s 100KV Datasheet Parameters ---
+KT_NM_PER_A = 0.083
+I_CONT_FREE_AIR = 40.0    # 3.32 Nm continuous
+I_CONT_FORCED_AIR = 60.0  # 4.98 Nm continuous (forced air)
+I_PEAK_3S = 80.0          # 6.64 Nm peak (3-second)
+GEAR_RATIO = 1.0          # Set > 1.0 if using a gearbox
+
+CONT_MOTOR_TORQUE = KT_NM_PER_A * I_CONT_FREE_AIR * GEAR_RATIO   # 3.32 Nm
+MAX_MOTOR_TORQUE = KT_NM_PER_A * I_PEAK_3S * GEAR_RATIO          # 6.64 Nm
+
+# Key-commanded wheel drive force & yaw torque targets
+KEY_DRIVE_FORCE = 45.0    # N horizontal traction command from u/j/h/k/f
+KEY_YAW_TORQUE = 8.0      # Nm yaw torque command from q/e
+
+# Wheel spin inertia & damping (independent from ball body)
+WHEEL_INERTIA = 0.005
+WHEEL_SPIN_DAMPING = 0.12
+
+# Roof tether default spring/damper values when active
+TETHER_STIFFNESS = 300.0
+TETHER_DAMPING = 90.0
+
+# Contact drag & gentle motion damping
+B_DRIVE = 3.0
+B_ROLLER = 1.0
+ANGULAR_DAMPING = 1.2
+LINEAR_DAMPING = 1.5
+
+YAW_RATE = 1.0
+PULSE_DURATION = 1.5
+HOLD_WINDOW = 0.18
+
+
+class TelemetryLog:
+    def __init__(self, stride: int = 5):
+        self.stride = stride
+        self.step_count = 0
+        self.t = []
+        self.roll_deg = []
+        self.pitch_deg = []
+        self.ball_roll_deg = []
+        self.ball_pitch_deg = []
+        self.tau = []
+
+    def clear(self):
+        self.step_count = 0
+        self.t.clear()
+        self.roll_deg.clear()
+        self.pitch_deg.clear()
+        self.ball_roll_deg.clear()
+        self.ball_pitch_deg.clear()
+        self.tau.clear()
+
+    def record(self, now: float, roll: float, pitch: float, ball_pos, active_tau):
+        self.step_count += 1
+        if self.step_count % self.stride != 0:
+            return
+        ball_roll = float(ball_pos[1]) / BALL_RADIUS
+        ball_pitch = float(ball_pos[0]) / BALL_RADIUS
+
+        self.t.append(now)
+        self.roll_deg.append(math.degrees(roll))
+        self.pitch_deg.append(math.degrees(pitch))
+        self.ball_roll_deg.append(math.degrees(ball_roll))
+        self.ball_pitch_deg.append(math.degrees(ball_pitch))
+        self.tau.append(tuple(float(x) for x in active_tau))
+
+    def plot(self):
+        if len(self.t) < 2:
+            print("[PLOT] Not enough samples recorded yet.")
+            return
+
+        t = np.asarray(self.t)
+        roll_deg = np.asarray(self.roll_deg)
+        pitch_deg = np.asarray(self.pitch_deg)
+        ball_roll_deg = np.asarray(self.ball_roll_deg)
+        ball_pitch_deg = np.asarray(self.ball_pitch_deg)
+        tau = np.asarray(self.tau)
+
+        fig, axes = plt.subplots(3, 1, figsize=(9, 8), sharex=True)
+
+        # Panel 1: Frame tilt angles
+        axes[0].plot(t, roll_deg, label="frame roll (deg)")
+        axes[0].plot(t, pitch_deg, label="frame pitch (deg)")
+        axes[0].set_ylabel("Frame Angle (deg)")
+        axes[0].set_title("Ballbot Angles & Motor Telemetry")
+        axes[0].grid(True, alpha=0.3)
+        axes[0].legend(loc="upper right", fontsize=8)
+
+        # Panel 2: Ball travel angles (pos / BALL_RADIUS in deg)
+        axes[1].plot(t, ball_roll_deg, label="ball roll angle (deg)")
+        axes[1].plot(t, ball_pitch_deg, label="ball pitch angle (deg)")
+        axes[1].set_ylabel("Ball Angle (deg)")
+        axes[1].grid(True, alpha=0.3)
+        axes[1].legend(loc="upper right", fontsize=8)
+
+        # Panel 3: Wheel motor torques + M8325s continuous/peak limits
+        axes[2].plot(t, tau[:, 0], label="tau_0 (Nm)")
+        axes[2].plot(t, tau[:, 1], label="tau_1 (Nm)")
+        axes[2].plot(t, tau[:, 2], label="tau_2 (Nm)")
+        axes[2].axhline(
+            CONT_MOTOR_TORQUE,
+            color="orange",
+            linestyle=":",
+            label=f"cont ±{CONT_MOTOR_TORQUE:.2f} Nm",
+        )
+        axes[2].axhline(-CONT_MOTOR_TORQUE, color="orange", linestyle=":")
+        axes[2].axhline(
+            MAX_MOTOR_TORQUE,
+            color="red",
+            linestyle="--",
+            label=f"peak ±{MAX_MOTOR_TORQUE:.2f} Nm",
+        )
+        axes[2].axhline(-MAX_MOTOR_TORQUE, color="red", linestyle="--")
+        axes[2].set_ylabel("Torque (Nm)")
+        axes[2].set_xlabel("Sim Time (s)")
+        axes[2].grid(True, alpha=0.3)
+        axes[2].legend(loc="upper right", ncol=3, fontsize=8)
+
+        plt.tight_layout()
+        plt.show()
+
+
+def build_local_wheel_frames():
+    """Build contact positions, traction directions, and spin axes in local frame coords."""
+    elev = math.radians(CONTACT_ELEV_DEG)
+    tilt = math.radians(TILT_DEG)
+
+    r_contacts = []
+    d_hats = []
+    a_hats = []
+
+    for az_deg, sign in zip(AZIMUTHS_DEG, DRIVE_SIGNS):
+        az = math.radians(az_deg)
+        rad_dir = np.array([math.cos(az), math.sin(az), 0.0], dtype=np.float64)
+        tan_dir = np.array([-math.sin(az), math.cos(az), 0.0], dtype=np.float64)
+        up_dir = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+
+        r_c = BALL_RADIUS * (math.cos(elev) * rad_dir + math.sin(elev) * up_dir)
+        a_base = math.cos(tilt) * tan_dir + math.sin(tilt) * up_dir
+        a_hat = a_base / np.linalg.norm(a_base)
+
+        d_raw = np.cross(a_hat, r_c / BALL_RADIUS)
+        d_hat = sign * (d_raw / np.linalg.norm(d_raw))
+
+        r_contacts.append(r_c)
+        d_hats.append(d_hat)
+        a_hats.append(a_hat)
+
+    return (
+        np.array(r_contacts, dtype=np.float64),
+        np.array(d_hats, dtype=np.float64),
+        np.array(a_hats, dtype=np.float64),
+    )
+
+
+def yaw_rot_z(yaw: float) -> np.ndarray:
+    c, s = math.cos(yaw), math.sin(yaw)
+    return np.array(
+        [[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64
+    )
+
+
+def solve_wheel_torques_from_wrench(
+    f_des_xy: np.ndarray,
+    tau_z_des: float,
+    r_world: np.ndarray,
+    d_world: np.ndarray,
+    torque_limit: float,
+) -> np.ndarray:
+    """Map desired horizontal ball force (Fx, Fy) and yaw torque (Tz) to 3 wheel torques."""
+    B = np.zeros((3, 3), dtype=np.float64)
+    for i in range(3):
+        B[0, i] = d_world[i, 0]
+        B[1, i] = d_world[i, 1]
+        B[2, i] = np.cross(r_world[i], d_world[i])[2]
+
+    w_des = np.array([f_des_xy[0], f_des_xy[1], tau_z_des], dtype=np.float64)
+    f_wheels = np.linalg.pinv(B) @ w_des
+    tau_wheels = f_wheels * WHEEL_RADIUS
+    return np.clip(tau_wheels, -torque_limit, torque_limit)
+
+
+def rod_basis_from_axis(axis: np.ndarray) -> np.ndarray:
+    """Build a 3x3 rotation matrix whose local +Z aligns with `axis`."""
+    z = axis / np.linalg.norm(axis)
+    helper = (
+        np.array([1.0, 0.0, 0.0], dtype=np.float64)
+        if abs(z[0]) < 0.9
+        else np.array([0.0, 1.0, 0.0], dtype=np.float64)
+    )
+    x = np.cross(helper, z)
+    x /= np.linalg.norm(x)
+    y = np.cross(z, x)
+    return np.column_stack((x, y, z))
+
+
+def draw_vector(scn, p0, vec, rgba, radius=0.006):
+    norm = float(np.linalg.norm(vec))
+    if norm < 1e-6 or scn.ngeom >= scn.maxgeom:
+        return
+    p1 = p0 + vec
+    mujoco.mjv_connector(
+        scn.geoms[scn.ngeom],
+        mujoco.mjtGeom.mjGEOM_CAPSULE,
+        radius,
+        p0.astype(np.float64),
+        p1.astype(np.float64),
+    )
+    scn.geoms[scn.ngeom].rgba[:] = rgba
+    scn.ngeom += 1
+
+
+def draw_contact_dot(scn, pos, rgba, radius=0.012):
+    if scn.ngeom >= scn.maxgeom:
+        return
+    g = scn.geoms[scn.ngeom]
+    mujoco.mjv_initGeom(
+        g,
+        mujoco.mjtGeom.mjGEOM_SPHERE,
+        np.array([radius, 0.0, 0.0], dtype=np.float64),
+        pos.astype(np.float64),
+        np.eye(3, dtype=np.float64).flatten(),
+        np.array(rgba, dtype=np.float64),
+    )
+    scn.ngeom += 1
+
+
+def draw_spinning_wheel(
+    scn, wheel_center, spin_axis, wheel_angle, radius=WHEEL_RADIUS
+):
+    """Draw a thin disc and a rotating spoke showing independent wheel spin."""
+    if scn.ngeom + 2 >= scn.maxgeom:
+        return
+    rot = rod_basis_from_axis(spin_axis)
+
+    g_disc = scn.geoms[scn.ngeom]
+    mujoco.mjv_initGeom(
+        g_disc,
+        mujoco.mjtGeom.mjGEOM_CYLINDER,
+        np.array([radius, radius, 0.012], dtype=np.float64),
+        wheel_center.astype(np.float64),
+        rot.flatten(),
+        np.array([0.85, 0.85, 0.15, 0.45], dtype=np.float64),
+    )
+    scn.ngeom += 1
+
+    spoke_dir = (
+        math.cos(wheel_angle) * rot[:, 0] + math.sin(wheel_angle) * rot[:, 1]
+    )
+    draw_vector(
+        scn,
+        wheel_center - spoke_dir * (radius * 0.85),
+        spoke_dir * (radius * 1.7),
+        [1.0, 0.95, 0.2, 0.95],
+        radius=0.004,
+    )
+
+
+def draw_wheel_viz(
+    scn, contacts, spin_axes, drive_dirs, forces_on_ball, wheel_angles
+):
+    for i in range(3):
+        p = contacts[i]
+        outward = p / max(np.linalg.norm(p), 1e-6)
+        wheel_center = p + outward * (WHEEL_RADIUS * 0.65)
+
+        draw_spinning_wheel(scn, wheel_center, spin_axes[i], wheel_angles[i])
+        draw_contact_dot(scn, p, [0.0, 0.9, 1.0, 0.95], radius=0.011)
+        draw_vector(
+            scn,
+            p,
+            spin_axes[i] * 0.14,
+            [0.95, 0.15, 0.85, 0.9],
+            radius=0.0045,
+        )
+        draw_vector(
+            scn, p, drive_dirs[i] * 0.14, [0.15, 0.90, 0.25, 0.9], radius=0.005
+        )
+        draw_vector(
+            scn,
+            p,
+            forces_on_ball[i] * 0.015,
+            [1.0, 0.55, 0.05, 0.95],
+            radius=0.0065,
+        )
+
+PITCH_FORCE_SIGN = 1.0   # Try -1.0 or +1.0 when testing forward/backward catch
+ROLL_FORCE_SIGN = 1.0    # Try -1.0 or +1.0 when testing left/right catch
+
+
+def compute_balance_torques(data, ball_id, frame_id, roll, pitch, r_world, d_world):
+    """Decoupled roll/pitch PD stabilizer mapped through omniwheel pseudoinverse."""
+    w_frame = data.qvel[9:12]
+    ball_pos = data.xpos[ball_id]
+    ball_vel = data.qvel[0:3]
+
+    # Outer loop: command small desired lean angles to recenter and damp the ball
+    kp_pos, kd_pos = 0.22, 0.18
+    max_lean = 0.14  # rad (~8 deg)
+
+    des_roll = np.clip(
+        -kp_pos * ball_pos[1] - kd_pos * ball_vel[1], -max_lean, max_lean
+    )
+    des_pitch = np.clip(
+        kp_pos * ball_pos[0] + kd_pos * ball_vel[0], -max_lean, max_lean
+    )
+
+    roll_err = roll - des_roll
+    pitch_err = pitch - des_pitch
+
+    # Inner loop: decoupled pitch (X) and roll (Y) PD commands
+    kp_tilt, kd_tilt = 170.0, 68.0
+    fx_des = PITCH_FORCE_SIGN * (-kp_tilt * pitch_err - kd_tilt * w_frame[1])
+    fy_des = ROLL_FORCE_SIGN * (kp_tilt * roll_err - kd_tilt * w_frame[0])
+
+    return solve_wheel_torques_from_wrench(
+        np.array([fx_des, fy_des], dtype=np.float64),
+        0.0,
+        r_world,
+        d_world,
+        MAX_MOTOR_TORQUE,
+    )
+
+
+def set_tether_state(model, tether_id, enabled: bool):
+    if tether_id >= 0:
+        model.tendon_stiffness[tether_id] = TETHER_STIFFNESS if enabled else 0.0
+        model.tendon_damping[tether_id] = TETHER_DAMPING if enabled else 0.0
+
+
+def stdin_reader(cmd_queue: queue.Queue):
+    """Read terminal lines in a background thread without blocking the viewer loop."""
+    while True:
+        try:
+            line = input()
+        except EOFError:
+            break
+        except Exception:
+            continue
+        if line is not None:
+            cmd_queue.put(line.strip())
+
+
+def main():
+    model = mujoco.MjModel.from_xml_path(XML_PATH)
+    data = mujoco.MjData(model)
+
+    ball_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "ball")
+    frame_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "frame")
+    tether_id = mujoco.mj_name2id(
+        model, mujoco.mjtObj.mjOBJ_TENDON, "roof_tether"
+    )
+
+    r_local, d_local, a_local = build_local_wheel_frames()
+
+    held_until = {}
+    yaw = 0.0
+    motors_enabled = True
+    balance_enabled = False
+    tether_enabled = True
+    set_tether_state(model, tether_id, tether_enabled)
+
+    wheel_angles = np.zeros(3, dtype=np.float64)
+    wheel_omegas = np.zeros(3, dtype=np.float64)
+    telem = TelemetryLog(stride=5)
+
+    pulse_tau = np.zeros(3, dtype=np.float64)
+    pulse_end_time = 0.0
+    zero3 = np.zeros(3, dtype=np.float64)
+
+    cmd_queue = queue.Queue()
+    reader_thread = threading.Thread(
+        target=stdin_reader, args=(cmd_queue,), daemon=True
+    )
+    reader_thread.start()
+
+    def key_callback(keycode):
+        nonlocal motors_enabled, balance_enabled, tether_enabled, pulse_tau, wheel_angles, wheel_omegas
+        ch = chr(keycode).lower() if 0 < keycode < 128 else ""
+        if ch == "m":
+            motors_enabled = not motors_enabled
+            if not motors_enabled:
+                pulse_tau[:] = 0.0
+                wheel_omegas[:] = 0.0
+            print(f"[MODE] Motors: {'ON' if motors_enabled else 'OFF'}")
+        elif ch == "b":
+            balance_enabled = not balance_enabled
+            print(
+                f"[MODE] Balance controller: {'ON' if balance_enabled else 'OFF'}"
+            )
+        elif ch == "t":
+            tether_enabled = not tether_enabled
+            set_tether_state(model, tether_id, tether_enabled)
+            print(
+                f"[MODE] Roof tether: {'ON' if tether_enabled else 'OFF'}"
+            )
+        elif ch == "r":
+            mujoco.mj_resetData(model, data)
+            pulse_tau[:] = 0.0
+            wheel_angles[:] = 0.0
+            wheel_omegas[:] = 0.0
+            print("[RESET] Simulation reset.")
+        elif ch in ("u", "j", "h", "k", "q", "e", "f"):
+            held_until[ch] = time.perf_counter() + HOLD_WINDOW
+
+    print(
+        f"M8325s 100KV Limits (gear={GEAR_RATIO}x): cont={CONT_MOTOR_TORQUE:.2f} Nm, peak={MAX_MOTOR_TORQUE:.2f} Nm"
+    )
+    print("Controls:")
+    print(
+        "  u/j: -X / +X wheel drive  |  h/k: -Y / +Y wheel drive (heading-aligned)"
+    )
+    print("  q/e: +Z / -Z yaw wheel torque |  f: forward wheel drive")
+    print("  m: toggle motors (ON)      |  t: toggle roof tether (ON)")
+    print("  b: toggle balance PD (OFF) |  r: reset")
+    print(
+        "  Terminal commands: 'm <t0> <t1> <t2>' (motor pulse), 'stop', 'b', 't', 'r'"
+    )
+
+    with mujoco.viewer.launch_passive(
+        model, data, key_callback=key_callback
+    ) as viewer:
+        viewer.cam.distance = 2.6
+        viewer.cam.elevation = -16.0
+
+        while viewer.is_running():
+            step_start = time.perf_counter()
+            now = data.time
+            now_wall = time.perf_counter()
+
+            # Drain non-blocking terminal commands
+            while not cmd_queue.empty():
+                cmd = cmd_queue.get_nowait()
+                if not cmd:
+                    continue
+                parts = cmd.lower().split()
+                if parts[0] == "stop":
+                    pulse_tau[:] = 0.0
+                    pulse_end_time = 0.0
+                    print("[CMD] Stopped motor pulse.")
+                elif parts[0] == "m" and len(parts) == 4:
+                    try:
+                        taus = np.array(
+                            [float(parts[1]), float(parts[2]), float(parts[3])],
+                            dtype=np.float64,
+                        )
+                        pulse_tau[:] = np.clip(
+                            taus, -MAX_MOTOR_TORQUE, MAX_MOTOR_TORQUE
+                        )
+                        pulse_end_time = now + PULSE_DURATION
+                        motors_enabled = True
+                        print(
+                            f"[CMD] Motor pulse {pulse_tau} Nm for {PULSE_DURATION}s"
+                        )
+                    except ValueError:
+                        print("[CMD] Usage: m <t0> <t1> <t2>")
+                elif parts[0] == "b":
+                    balance_enabled = not balance_enabled
+                    print(
+                        f"[MODE] Balance controller: {'ON' if balance_enabled else 'OFF'}"
+                    )
+                elif parts[0] == "t":
+                    tether_enabled = not tether_enabled
+                    set_tether_state(model, tether_id, tether_enabled)
+                    print(
+                        f"[MODE] Roof tether: {'ON' if tether_enabled else 'OFF'}"
+                    )
+                elif parts[0] == "r":
+                    mujoco.mj_resetData(model, data)
+                    pulse_tau[:] = 0.0
+                    wheel_angles[:] = 0.0
+                    wheel_omegas[:] = 0.0
+                    print("[RESET] Simulation reset.")
+
+            active_keys = {
+                k for k, exp in held_until.items() if exp >= now_wall
+            }
+
+            R_frame = data.xmat[frame_id].reshape(3, 3)
+            z_f = R_frame[:, 2]
+            roll = math.atan2(z_f[1], z_f[2])
+            pitch = math.atan2(-z_f[0], z_f[2])
+
+            r_world = (R_frame @ r_local.T).T
+            d_world = (R_frame @ d_local.T).T
+            a_world = (R_frame @ a_local.T).T
+
+            p_ball = data.xpos[ball_id]
+            contacts_world = p_ball[None, :] + r_world
+
+            if "q" in active_keys:
+                yaw += YAW_RATE * model.opt.timestep
+            if "e" in active_keys:
+                yaw -= YAW_RATE * model.opt.timestep
+
+            R_yaw = yaw_rot_z(yaw)
+            dir_local = np.zeros(3, dtype=np.float64)
+            if "u" in active_keys:
+                dir_local[0] -= 1.0
+            if "j" in active_keys:
+                dir_local[0] += 1.0
+            if "h" in active_keys:
+                dir_local[1] -= 1.0
+            if "k" in active_keys:
+                dir_local[1] += 1.0
+            if "f" in active_keys:
+                dir_local[0] += 1.0
+
+            f_key_world = np.zeros(3, dtype=np.float64)
+            if np.linalg.norm(dir_local) > 0:
+                dir_local /= np.linalg.norm(dir_local)
+                f_key_world = KEY_DRIVE_FORCE * (R_yaw @ dir_local)
+
+            tau_z_key = 0.0
+            if "q" in active_keys:
+                tau_z_key += KEY_YAW_TORQUE
+            if "e" in active_keys:
+                tau_z_key -= KEY_YAW_TORQUE
+
+            has_key_drive = (
+                np.linalg.norm(f_key_world) > 0.0 or abs(tau_z_key) > 0.0
+            )
+
+            active_tau = np.zeros(3, dtype=np.float64)
+            if motors_enabled:
+                if now <= pulse_end_time:
+                    active_tau = pulse_tau.copy()
+                elif has_key_drive:
+                    active_tau = solve_wheel_torques_from_wrench(
+                        f_key_world[:2],
+                        tau_z_key,
+                        r_world,
+                        d_world,
+                        CONT_MOTOR_TORQUE,
+                    )
+                elif balance_enabled:
+                    active_tau = compute_balance_torques(
+                        data, ball_id, frame_id, roll, pitch, r_world, d_world
+                    )
+
+            telem.record(now, roll, pitch, p_ball, active_tau)
+
+            data.xfrc_applied[:] = 0.0
+            data.qfrc_applied[:] = 0.0
+
+            if data.qvel.shape[0] >= 12:
+                data.qfrc_applied[0:3] -= LINEAR_DAMPING * data.qvel[0:3]
+                data.qfrc_applied[3:6] -= ANGULAR_DAMPING * data.qvel[3:6]
+                data.qfrc_applied[6:9] -= LINEAR_DAMPING * data.qvel[6:9]
+                data.qfrc_applied[9:12] -= ANGULAR_DAMPING * data.qvel[9:12]
+
+            v_ball_lin = data.qvel[0:3]
+            w_ball = data.qvel[3:6]
+            v_frame_lin = data.qvel[6:9]
+            w_frame = data.qvel[9:12]
+            p_frame = data.xpos[frame_id]
+
+            forces_on_ball = np.zeros((3, 3), dtype=np.float64)
+
+            for i in range(3):
+                r_b = contacts_world[i] - p_ball
+                r_f = contacts_world[i] - p_frame
+
+                v_b_pt = v_ball_lin + np.cross(w_ball, r_b)
+                v_f_pt = v_frame_lin + np.cross(w_frame, r_f)
+                v_rel = v_b_pt - v_f_pt
+
+                v_drive = float(np.dot(v_rel, d_world[i]))
+                v_lat_vec = (
+                    v_rel
+                    - v_drive * d_world[i]
+                    - float(np.dot(v_rel, a_world[i])) * a_world[i]
+                )
+
+                target_spin_rate = v_drive / WHEEL_RADIUS
+                wheel_torque = active_tau[i] - WHEEL_SPIN_DAMPING * (
+                    wheel_omegas[i] - target_spin_rate
+                )
+                wheel_omegas[i] += (
+                    wheel_torque / WHEEL_INERTIA
+                ) * model.opt.timestep
+                wheel_angles[i] = (
+                    wheel_angles[i] + wheel_omegas[i] * model.opt.timestep
+                ) % (2.0 * math.pi)
+
+                f_drive = (active_tau[i] / WHEEL_RADIUS) * d_world[i]
+                f_drag = -B_DRIVE * v_drive * d_world[i] - B_ROLLER * v_lat_vec
+                f_total_ball = f_drive + f_drag
+
+                forces_on_ball[i] = f_total_ball
+
+                mujoco.mj_applyFT(
+                    model,
+                    data,
+                    f_total_ball,
+                    zero3,
+                    contacts_world[i],
+                    ball_id,
+                    data.qfrc_applied,
+                )
+                mujoco.mj_applyFT(
+                    model,
+                    data,
+                    -f_total_ball,
+                    zero3,
+                    contacts_world[i],
+                    frame_id,
+                    data.qfrc_applied,
+                )
+
+            mujoco.mj_step(model, data)
+
+            viewer.cam.azimuth = math.degrees(yaw) + 180.0
+            viewer.cam.lookat[:] = p_ball + np.array(
+                [0.0, 0.0, 0.25], dtype=np.float64
+            )
+
+            viewer.user_scn.ngeom = 0
+            draw_wheel_viz(
+                viewer.user_scn,
+                contacts_world,
+                a_world,
+                d_world,
+                forces_on_ball,
+                wheel_angles,
+            )
+            viewer.sync()
+
+            elapsed = time.perf_counter() - step_start
+            sleep_time = model.opt.timestep - elapsed
+            if sleep_time > 0:
+                time.sleep(sleep_time)
+
+    telem.plot()
+
+
+if __name__ == "__main__":
+    main()

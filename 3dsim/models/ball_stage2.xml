@@ -1,0 +1,58 @@
+<mujoco model="ballbot_chair_stage2">
+  <compiler angle="radian" coordinate="local"/>
+  <option timestep="0.002" gravity="0 0 -9.81" integrator="RK4"/>
+
+  <visual>
+    <headlight ambient="0.35 0.35 0.35" diffuse="0.7 0.7 0.7" specular="0.2 0.2 0.2"/>
+  </visual>
+
+  <worldbody>
+    <light pos="0 0 4" dir="0 0 -1"/>
+    <geom name="floor" type="plane" size="10 10 0.1" rgba="0.2 0.22 0.25 1"
+          friction="1.0 0.005 0.0001"/>
+
+    <!-- Overhead roof / gantry anchor for safety tether -->
+    <body name="roof_anchor" pos="0 0 2.20">
+      <geom name="roof_beam" type="box" size="0.45 0.04 0.04"
+            rgba="0.35 0.38 0.42 0.65" contype="0" conaffinity="0"/>
+      <site name="roof_site" pos="0 0 0" size="0.02"/>
+    </body>
+
+    <!-- Ball: 0.30 m radius -> center at z = 0.30 m when resting on floor -->
+    <body name="ball" pos="0 0 0.30">
+      <freejoint name="ball_joint"/>
+      <inertial pos="0 0 0" mass="13.0" diaginertia="0.468 0.468 0.468"/>
+      <geom name="ball_geom" type="sphere" size="0.30"
+            rgba="0.82 0.85 0.90 0.55" friction="1.0 0.005 0.0001"/>
+    </body>
+
+    <!-- Unfrozen Chair / Platform Frame -->
+    <body name="frame" pos="0 0 0.30">
+      <freejoint name="frame_joint"/>
+      <inertial pos="0 0 0.38" mass="65.0" diaginertia="4.2 4.2 2.4"/>
+
+      <!-- Attachment point near top of chair frame for overhead tether -->
+      <site name="frame_tether_site" pos="0 0 0.78" size="0.015" rgba="1 0.8 0.2 1"/>
+
+      <!-- Seat & base structural cues -->
+      <geom name="seat_pan" type="cylinder" pos="0 0 0.48" size="0.24 0.025"
+            rgba="0.25 0.45 0.75 0.85" contype="0" conaffinity="0"/>
+      <geom name="seat_back" type="box" pos="-0.20 0 0.68" size="0.03 0.20 0.18"
+            rgba="0.25 0.45 0.75 0.85" contype="0" conaffinity="0"/>
+      <geom name="support_ring" type="cylinder" pos="0 0 0.14" size="0.36 0.015"
+            rgba="0.45 0.48 0.52 0.35" contype="0" conaffinity="0"/>
+    </body>
+  </worldbody>
+
+  <tendon>
+    <spatial name="roof_tether" width="0.008" rgba="0.95 0.85 0.2 0.85"
+             springlength="1.12" stiffness="400" damping="80">
+      <site site="roof_site"/>
+      <site site="frame_tether_site"/>
+    </spatial>
+  </tendon>
+
+  <equality>
+    <connect name="ball_frame_pivot" body1="frame" body2="ball" anchor="0 0 0"/>
+  </equality>
+</mujoco>
