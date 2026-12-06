@@ -21,9 +21,10 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 XML_PATH = str(SCRIPT_DIR / "models" / "ball_stage2.xml")
 
 # --- Google Drive Desktop Paths ---
-DRIVE_REL_MODEL_PATH = Path("ballbot_rl") / "ppo_ballbot_untethered.zip"
+DRIVE_REL_MODEL_PATH = Path("ballbot_rl") / "ppo_ballbot_yaw_long.zip"
+DRIVE_REL_FALLBACK_MODEL = Path("ballbot_rl") / "ppo_ballbot_untethered.zip"
 DRIVE_REL_CHECKPOINT_DIR = Path("ballbot_rl") / "checkpoints"
-LOCAL_MODEL_CACHE = SCRIPT_DIR / "ppo_ballbot_untethered.zip"
+LOCAL_MODEL_CACHE = SCRIPT_DIR / "ppo_ballbot_yaw_long.zip"
 
 # --- Geometry & Drivetrain Parameters ---
 BALL_RADIUS = 0.30
@@ -80,7 +81,7 @@ MOTOR_KEY_MAP = {
 
 
 def find_synced_drive_model() -> Path | None:
-    """Find ppo_ballbot_untethered.zip or latest checkpoint in Google Drive on desktop."""
+    """Find latest yaw_long checkpoint/model or synced model in Google Drive on desktop."""
     candidate_roots = [
         Path.home() / "Google Drive" / "My Drive",
         Path.home() / "Google Drive",
@@ -96,18 +97,27 @@ def find_synced_drive_model() -> Path | None:
     for root in candidate_roots:
         if not root.exists():
             continue
-        exact = root / DRIVE_REL_MODEL_PATH
-        if exact.exists():
-            return exact
         ckpt_dir = root / DRIVE_REL_CHECKPOINT_DIR
         if ckpt_dir.is_dir():
-            zips = sorted(
+            yaw_zips = sorted(
+                ckpt_dir.glob("*yaw*.zip"),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+            if yaw_zips:
+                return yaw_zips[0]
+            all_zips = sorted(
                 ckpt_dir.glob("*.zip"),
                 key=lambda p: p.stat().st_mtime,
                 reverse=True,
             )
-            if zips:
-                return zips[0]
+            if all_zips:
+                return all_zips[0]
+
+        for rel in (DRIVE_REL_MODEL_PATH, DRIVE_REL_FALLBACK_MODEL):
+            exact = root / rel
+            if exact.exists():
+                return exact
     return None
 
 
@@ -121,7 +131,7 @@ def resolve_ai_policy_path() -> Path | None:
         return LOCAL_MODEL_CACHE
 
     local_zips = sorted(
-        SCRIPT_DIR.glob("ppo_ballbot*.zip"),
+        SCRIPT_DIR.glob("*.zip"),
         key=lambda p: p.stat().st_mtime,
         reverse=True,
     )
@@ -465,8 +475,9 @@ def main():
     if SB3_AVAILABLE and policy_path is not None:
         try:
             ai_policy = PPO.load(str(policy_path), device="cpu")
+            obs_dim = ai_policy.observation_space.shape[0]
             print(
-                f"[AI] Loaded PPO model from {policy_path} (press 'a' to toggle)"
+                f"[AI] Loaded PPO model ({obs_dim} obs) from {policy_path} (press 'a' to toggle)"
             )
         except Exception as exc:
             print(f"[AI] Failed to load {policy_path}: {exc}")
@@ -698,6 +709,7 @@ def main():
             z_f = R_frame[:, 2]
             roll = math.atan2(z_f[1], z_f[2])
             pitch = math.atan2(-z_f[0], z_f[2])
+            yaw_frame = math.atan2(R_frame[1, 0], R_frame[0, 0])
 
             r_world = (R_frame @ r_local.T).T
             d_world = (R_frame @ d_local.T).T
@@ -769,23 +781,44 @@ def main():
                 elif ai_enabled and ai_policy is not None:
                     w_frame = data.qvel[9:12]
                     ball_vel = data.qvel[0:3]
-                    obs = np.array(
-                        [
-                            roll,
-                            pitch,
-                            w_frame[0],
-                            w_frame[1],
-                            w_frame[2],
-                            p_ball[0],
-                            p_ball[1],
-                            ball_vel[0],
-                            ball_vel[1],
-                            prev_tau[0] / MAX_MOTOR_TORQUE,
-                            prev_tau[1] / MAX_MOTOR_TORQUE,
-                            prev_tau[2] / MAX_MOTOR_TORQUE,
-                        ],
-                        dtype=np.float32,
-                    )
+                    expected_dim = ai_policy.observation_space.shape[0]
+                    if expected_dim == 13:
+                        obs = np.array(
+                            [
+                                roll,
+                                pitch,
+                                yaw_frame,
+                                w_frame[0],
+                                w_frame[1],
+                                w_frame[2],
+                                p_ball[0],
+                                p_ball[1],
+                                ball_vel[0],
+                                ball_vel[1],
+                                prev_tau[0] / MAX_MOTOR_TORQUE,
+                                prev_tau[1] / MAX_MOTOR_TORQUE,
+                                prev_tau[2] / MAX_MOTOR_TORQUE,
+                            ],
+                            dtype=np.float32,
+                        )
+                    else:
+                        obs = np.array(
+                            [
+                                roll,
+                                pitch,
+                                w_frame[0],
+                                w_frame[1],
+                                w_frame[2],
+                                p_ball[0],
+                                p_ball[1],
+                                ball_vel[0],
+                                ball_vel[1],
+                                prev_tau[0] / MAX_MOTOR_TORQUE,
+                                prev_tau[1] / MAX_MOTOR_TORQUE,
+                                prev_tau[2] / MAX_MOTOR_TORQUE,
+                            ],
+                            dtype=np.float32,
+                        )
                     action, _ = ai_policy.predict(obs, deterministic=True)
                     active_tau = (
                         np.clip(np.asarray(action, dtype=np.float64), -1.0, 1.0)
