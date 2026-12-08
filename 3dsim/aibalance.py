@@ -544,6 +544,81 @@ def compute_balance_torques(data, ball_id, frame_id, roll, pitch, r_world, d_wor
     )
 
 
+def build_ai_obs(
+    expected_dim: int,
+    roll: float,
+    pitch: float,
+    yaw_frame: float,
+    w_frame: np.ndarray,
+    p_ball: np.ndarray,
+    ball_vel: np.ndarray,
+    prev_tau: np.ndarray,
+    cmd_vx: float,
+    cmd_vy: float,
+    cmd_wz: float,
+) -> np.ndarray:
+    """Build observation vector matching 16-obs command models, 13-obs, or 12-obs models."""
+    norm_prev_tau = prev_tau / MAX_MOTOR_TORQUE
+    if expected_dim == 16:
+        return np.array(
+            [
+                roll,
+                pitch,
+                yaw_frame,
+                w_frame[0],
+                w_frame[1],
+                w_frame[2],
+                p_ball[0],
+                p_ball[1],
+                ball_vel[0],
+                ball_vel[1],
+                norm_prev_tau[0],
+                norm_prev_tau[1],
+                norm_prev_tau[2],
+                cmd_vx,
+                cmd_vy,
+                cmd_wz,
+            ],
+            dtype=np.float32,
+        )
+    if expected_dim == 13:
+        return np.array(
+            [
+                roll,
+                pitch,
+                yaw_frame,
+                w_frame[0],
+                w_frame[1],
+                w_frame[2],
+                p_ball[0],
+                p_ball[1],
+                ball_vel[0],
+                ball_vel[1],
+                norm_prev_tau[0],
+                norm_prev_tau[1],
+                norm_prev_tau[2],
+            ],
+            dtype=np.float32,
+        )
+    return np.array(
+        [
+            roll,
+            pitch,
+            w_frame[0],
+            w_frame[1],
+            w_frame[2],
+            p_ball[0],
+            p_ball[1],
+            ball_vel[0],
+            ball_vel[1],
+            norm_prev_tau[0],
+            norm_prev_tau[1],
+            norm_prev_tau[2],
+        ],
+        dtype=np.float32,
+    )
+
+
 def set_tether_state(model, tether_id, enabled: bool):
     if tether_id >= 0:
         model.tendon_stiffness[tether_id] = TETHER_STIFFNESS if enabled else 0.0
@@ -597,6 +672,11 @@ def main():
     time_scale = TIME_SCALE_PRESETS[speed_idx]
     set_tether_state(model, tether_id, tether_enabled)
 
+    # Desired velocity & yaw-rate commands for 16-obs command-following policies
+    cmd_vx = 0.0
+    cmd_vy = 0.0
+    cmd_wz = 0.0
+
     wheel_angles = np.zeros(3, dtype=np.float64)
     wheel_omegas = np.zeros(3, dtype=np.float64)
     telem = TelemetryLog(stride=5)
@@ -627,7 +707,7 @@ def main():
 
     def key_callback(keycode):
         nonlocal motors_enabled, balance_enabled, ai_enabled, tether_enabled, paused, single_step_requested
-        nonlocal pulse_tau, wheel_angles, wheel_omegas, speed_idx, time_scale
+        nonlocal pulse_tau, wheel_angles, wheel_omegas, speed_idx, time_scale, cmd_vx, cmd_vy, cmd_wz
         ch = chr(keycode).lower() if 0 < keycode < 128 else ""
         if ch == "p":
             paused = not paused
@@ -681,7 +761,10 @@ def main():
             prev_tau[:] = 0.0
             wheel_angles[:] = 0.0
             wheel_omegas[:] = 0.0
-            print("[RESET] Simulation reset.")
+            cmd_vx = 0.0
+            cmd_vy = 0.0
+            cmd_wz = 0.0
+            print("[RESET] Simulation reset (commands zeroed).")
         elif ch in (
             "u",
             "j",
@@ -706,7 +789,9 @@ def main():
     print(
         "  u/j: -X / +X chair-top push  |  h/k: -Y / +Y chair-top push  |  f: +X chair-top push"
     )
-    print("  q/e: +Z / -Z yaw torque      |  a: toggle AI PPO policy     |  b: toggle balance PD (OFF)")
+    print(
+        "  q/e: +Z / -Z yaw torque      |  a: toggle AI PPO policy     |  b: toggle balance PD (OFF)"
+    )
     print("Single-Motor Controls (fwd / rev):")
     print(
         "  1/2: Motor 0 (+/-)  |  3/4: Motor 1 (+/-)  |  5/6: Motor 2 (+/-)"
@@ -718,7 +803,7 @@ def main():
     print("  p: freeze/unpause          |  .: single physics step (when frozen)")
     print("  [/]: slower / faster sim speed (0.05x .. 2.0x)")
     print(
-        "  Terminal commands: 'm <t0> <t1> <t2>', 'stop', 'p', 'step', 'speed <mult>', 'pick', 'a', 'b', 't', 'r'"
+        "  Terminal commands: 'cmd <vx> <vy> <wz>', 'm <t0> <t1> <t2>', 'stop', 'p', 'step', 'speed <mult>', 'pick', 'a', 'b', 't', 'r'"
     )
 
     with mujoco.viewer.launch_passive(
@@ -759,10 +844,23 @@ def main():
                 if not cmd:
                     continue
                 parts = cmd.lower().split()
-                if parts[0] == "stop":
+                if parts[0] == "cmd" and len(parts) == 4:
+                    try:
+                        cmd_vx = float(parts[1])
+                        cmd_vy = float(parts[2])
+                        cmd_wz = float(parts[3])
+                        print(
+                            f"[CMD] Target set: vx={cmd_vx:.2f} m/s, vy={cmd_vy:.2f} m/s, wz={cmd_wz:.2f} rad/s"
+                        )
+                    except ValueError:
+                        print("[CMD] Usage: cmd <vx> <vy> <wz>")
+                elif parts[0] == "stop":
                     pulse_tau[:] = 0.0
                     pulse_end_time = 0.0
-                    print("[CMD] Stopped motor pulse.")
+                    cmd_vx = 0.0
+                    cmd_vy = 0.0
+                    cmd_wz = 0.0
+                    print("[CMD] Stopped motor pulse & zeroed velocity/yaw commands.")
                 elif parts[0] == "pick":
                     init_dir = (
                         policy_path.parent
@@ -841,7 +939,10 @@ def main():
                     prev_tau[:] = 0.0
                     wheel_angles[:] = 0.0
                     wheel_omegas[:] = 0.0
-                    print("[RESET] Simulation reset.")
+                    cmd_vx = 0.0
+                    cmd_vy = 0.0
+                    cmd_wz = 0.0
+                    print("[RESET] Simulation reset (commands zeroed).")
 
             active_keys = {
                 k for k, exp in held_until.items() if exp >= now_wall
@@ -916,43 +1017,19 @@ def main():
                     w_frame = data.qvel[9:12]
                     ball_vel = data.qvel[0:3]
                     expected_dim = ai_policy.observation_space.shape[0]
-                    if expected_dim == 13:
-                        obs = np.array(
-                            [
-                                roll,
-                                pitch,
-                                yaw_frame,
-                                w_frame[0],
-                                w_frame[1],
-                                w_frame[2],
-                                p_ball[0],
-                                p_ball[1],
-                                ball_vel[0],
-                                ball_vel[1],
-                                prev_tau[0] / MAX_MOTOR_TORQUE,
-                                prev_tau[1] / MAX_MOTOR_TORQUE,
-                                prev_tau[2] / MAX_MOTOR_TORQUE,
-                            ],
-                            dtype=np.float32,
-                        )
-                    else:
-                        obs = np.array(
-                            [
-                                roll,
-                                pitch,
-                                w_frame[0],
-                                w_frame[1],
-                                w_frame[2],
-                                p_ball[0],
-                                p_ball[1],
-                                ball_vel[0],
-                                ball_vel[1],
-                                prev_tau[0] / MAX_MOTOR_TORQUE,
-                                prev_tau[1] / MAX_MOTOR_TORQUE,
-                                prev_tau[2] / MAX_MOTOR_TORQUE,
-                            ],
-                            dtype=np.float32,
-                        )
+                    obs = build_ai_obs(
+                        expected_dim,
+                        roll,
+                        pitch,
+                        yaw_frame,
+                        w_frame,
+                        p_ball,
+                        ball_vel,
+                        prev_tau,
+                        cmd_vx,
+                        cmd_vy,
+                        cmd_wz,
+                    )
                     action, _ = ai_policy.predict(obs, deterministic=True)
                     active_tau = (
                         np.clip(np.asarray(action, dtype=np.float64), -1.0, 1.0)
