@@ -4,6 +4,8 @@ import queue
 import string
 import threading
 import time
+import tkinter as tk
+from tkinter import filedialog
 import matplotlib.pyplot as plt
 import mujoco
 import mujoco.viewer
@@ -44,8 +46,9 @@ GEAR_RATIO = 1.0          # Set > 1.0 if using a gearbox
 CONT_MOTOR_TORQUE = KT_NM_PER_A * I_CONT_FREE_AIR * GEAR_RATIO   # 3.32 Nm
 MAX_MOTOR_TORQUE = KT_NM_PER_A * I_PEAK_3S * GEAR_RATIO          # 6.64 Nm
 
-# Key-commanded wheel drive force, yaw torque & individual motor test torque
-KEY_DRIVE_FORCE = 45.0                    # N horizontal traction command from u/j/h/k/f
+# Top-of-chair push / lean disturbance force & yaw torque command
+KEY_PUSH_FORCE = 18.0                     # N horizontal push at top of chair from u/j/h/k/f
+CHAIR_PUSH_HEIGHT = 0.55                  # m above frame origin (mimics upper-chair/lean force)
 KEY_YAW_TORQUE = 8.0                      # Nm yaw torque command from q/e
 SINGLE_MOTOR_TORQUE = CONT_MOTOR_TORQUE  # Nm for keys 1/2, 3/4, 5/6
 
@@ -78,6 +81,10 @@ MOTOR_KEY_MAP = {
     "5": (2, +1.0),
     "6": (2, -1.0),
 }
+
+
+def wrap_angle_deg(deg: float) -> float:
+    return ((deg + 180.0) % 360.0) - 180.0
 
 
 def find_synced_drive_model() -> Path | None:
@@ -136,6 +143,105 @@ def resolve_ai_policy_path() -> Path | None:
         reverse=True,
     )
     return local_zips[0] if local_zips else None
+
+
+def load_ppo_model(zip_path: Path):
+    """Safely load a PPO checkpoint/model from disk."""
+    if not SB3_AVAILABLE:
+        print(
+            "[AI] stable-baselines3 not installed locally; run `pip install stable-baselines3` to use AI policy."
+        )
+        return None
+    try:
+        loaded = PPO.load(str(zip_path), device="cpu")
+        obs_dim = loaded.observation_space.shape[0]
+        print(f"[AI] Loaded PPO model ({obs_dim} obs) from {zip_path}")
+        return loaded
+    except Exception as exc:
+        print(f"[AI] Failed to load {zip_path}: {exc}")
+        return None
+
+
+def choose_model_file(initial_dir: Path) -> Path | None:
+    """Open a file dialog to select a PPO .zip checkpoint or model."""
+    try:
+        root = tk.Tk()
+        root.withdraw()
+        root.attributes("-topmost", True)
+        selected = filedialog.askopenfilename(
+            title="Select PPO Ballbot Model (.zip)",
+            initialdir=str(
+                initial_dir if initial_dir.exists() else Path.home()
+            ),
+            filetypes=[("PPO Model ZIP", "*.zip"), ("All Files", "*.*")],
+        )
+        root.destroy()
+        return Path(selected) if selected else None
+    except Exception as exc:
+        print(f"[AI] Could not open file picker: {exc}")
+        return None
+
+
+def start_model_picker_button(picker_queue: queue.Queue, initial_name: str):
+    """Launch a small button window so you can pick any model .zip anytime."""
+    state = {"win": None, "label": None}
+
+    def _run_gui():
+        try:
+            win = tk.Tk()
+            win.title("Ballbot Model Picker")
+            win.geometry("300x110")
+            win.attributes("-topmost", True)
+            state["win"] = win
+
+            lbl = tk.Label(
+                win, text=f"Active: {initial_name}", wraplength=280, pady=4
+            )
+            lbl.pack()
+            state["label"] = lbl
+
+            def on_click():
+                picker_queue.put(("PICK_MODEL", None))
+
+            btn = tk.Button(
+                win,
+                text="Choose Model (.zip)",
+                command=on_click,
+                padx=12,
+                pady=6,
+            )
+            btn.pack(pady=4)
+
+            def _on_close():
+                state["win"] = None
+                state["label"] = None
+                win.destroy()
+
+            win.protocol("WM_DELETE_WINDOW", _on_close)
+            win.mainloop()
+        except Exception:
+            pass
+
+    def _set_label(text: str):
+        win = state.get("win")
+        lbl = state.get("label")
+        if win is not None and lbl is not None:
+            try:
+                win.after(0, lambda t=text: lbl.config(text=t))
+            except Exception:
+                pass
+
+    def _close_gui():
+        win = state.get("win")
+        if win is not None:
+            try:
+                win.after(0, win.destroy)
+            except Exception:
+                pass
+
+    t = threading.Thread(target=_run_gui, daemon=True)
+    t.start()
+    return _set_label, _close_gui
 
 
 class TelemetryLog:
@@ -472,24 +578,16 @@ def main():
     ai_policy = None
     ai_enabled = False
     policy_path = resolve_ai_policy_path()
-    if SB3_AVAILABLE and policy_path is not None:
-        try:
-            ai_policy = PPO.load(str(policy_path), device="cpu")
-            obs_dim = ai_policy.observation_space.shape[0]
-            print(
-                f"[AI] Loaded PPO model ({obs_dim} obs) from {policy_path} (press 'a' to toggle)"
-            )
-        except Exception as exc:
-            print(f"[AI] Failed to load {policy_path}: {exc}")
-    elif not SB3_AVAILABLE:
-        print(
-            "[AI] stable-baselines3 not installed locally; run `pip install stable-baselines3` to use AI policy."
-        )
+    if policy_path is not None:
+        ai_policy = load_ppo_model(policy_path)
+        if ai_policy is not None:
+            print("[AI] Press 'a' or use the Model Picker button to switch models.")
     else:
         print("[AI] No Drive/local PPO model found yet.")
 
     held_until = {}
     yaw = 0.0
+    cam_yaw_smoothed = None
     motors_enabled = True
     balance_enabled = False
     tether_enabled = True
@@ -509,10 +607,14 @@ def main():
     zero3 = np.zeros(3, dtype=np.float64)
 
     cmd_queue = queue.Queue()
+    picker_queue = queue.Queue()
     reader_thread = threading.Thread(
         target=stdin_reader, args=(cmd_queue,), daemon=True
     )
     reader_thread.start()
+    set_picker_label, close_picker_gui = start_model_picker_button(
+        picker_queue, policy_path.name if policy_path is not None else "None"
+    )
 
     def set_speed_value(new_scale: float):
         nonlocal time_scale, speed_idx
@@ -600,12 +702,11 @@ def main():
     print(
         f"M8325s 100KV Limits (gear={GEAR_RATIO}x): cont={CONT_MOTOR_TORQUE:.2f} Nm, peak={MAX_MOTOR_TORQUE:.2f} Nm"
     )
-    print("Drive / Balance / AI Controls:")
+    print("Top-of-Chair Lean / Push & Yaw Controls (AI stays active):")
     print(
-        "  u/j: -X / +X wheel drive  |  h/k: -Y / +Y wheel drive (heading-aligned)"
+        "  u/j: -X / +X chair-top push  |  h/k: -Y / +Y chair-top push  |  f: +X chair-top push"
     )
-    print("  q/e: +Z / -Z yaw wheel torque |  f: forward wheel drive")
-    print("  a: toggle AI PPO policy     |  b: toggle balance PD (OFF)")
+    print("  q/e: +Z / -Z yaw torque      |  a: toggle AI PPO policy     |  b: toggle balance PD (OFF)")
     print("Single-Motor Controls (fwd / rev):")
     print(
         "  1/2: Motor 0 (+/-)  |  3/4: Motor 1 (+/-)  |  5/6: Motor 2 (+/-)"
@@ -617,7 +718,7 @@ def main():
     print("  p: freeze/unpause          |  .: single physics step (when frozen)")
     print("  [/]: slower / faster sim speed (0.05x .. 2.0x)")
     print(
-        "  Terminal commands: 'm <t0> <t1> <t2>', 'stop', 'p', 'step', 'speed <mult>', 'a', 'b', 't', 'r'"
+        "  Terminal commands: 'm <t0> <t1> <t2>', 'stop', 'p', 'step', 'speed <mult>', 'pick', 'a', 'b', 't', 'r'"
     )
 
     with mujoco.viewer.launch_passive(
@@ -631,6 +732,28 @@ def main():
             now = data.time
             now_wall = time.perf_counter()
 
+            while not picker_queue.empty():
+                msg, _ = picker_queue.get_nowait()
+                if msg == "PICK_MODEL":
+                    init_dir = (
+                        policy_path.parent
+                        if policy_path is not None
+                        else SCRIPT_DIR
+                    )
+                    chosen = choose_model_file(init_dir)
+                    if chosen is not None:
+                        loaded = load_ppo_model(chosen)
+                        if loaded is not None:
+                            ai_policy = loaded
+                            policy_path = chosen
+                            ai_enabled = True
+                            balance_enabled = False
+                            prev_tau[:] = 0.0
+                            set_picker_label(f"Active: {chosen.name}")
+                            print(
+                                f"[AI] Switched to {chosen.name} (AI policy ON)"
+                            )
+
             while not cmd_queue.empty():
                 cmd = cmd_queue.get_nowait()
                 if not cmd:
@@ -640,6 +763,25 @@ def main():
                     pulse_tau[:] = 0.0
                     pulse_end_time = 0.0
                     print("[CMD] Stopped motor pulse.")
+                elif parts[0] == "pick":
+                    init_dir = (
+                        policy_path.parent
+                        if policy_path is not None
+                        else SCRIPT_DIR
+                    )
+                    chosen = choose_model_file(init_dir)
+                    if chosen is not None:
+                        loaded = load_ppo_model(chosen)
+                        if loaded is not None:
+                            ai_policy = loaded
+                            policy_path = chosen
+                            ai_enabled = True
+                            balance_enabled = False
+                            prev_tau[:] = 0.0
+                            set_picker_label(f"Active: {chosen.name}")
+                            print(
+                                f"[AI] Switched to {chosen.name} (AI policy ON)"
+                            )
                 elif parts[0] == "m" and len(parts) == 4:
                     try:
                         taus = np.array(
@@ -716,6 +858,7 @@ def main():
             a_world = (R_frame @ a_local.T).T
 
             p_ball = data.xpos[ball_id]
+            p_frame = data.xpos[frame_id]
             contacts_world = p_ball[None, :] + r_world
 
             advance_sim = (not paused) or single_step_requested
@@ -727,7 +870,7 @@ def main():
                 if "e" in active_keys:
                     yaw -= YAW_RATE * model.opt.timestep
 
-            R_yaw = yaw_rot_z(yaw)
+            # Compute top-of-chair push force in world XY (does NOT override AI/balance motor control)
             dir_local = np.zeros(3, dtype=np.float64)
             if "u" in active_keys:
                 dir_local[0] -= 1.0
@@ -740,20 +883,19 @@ def main():
             if "f" in active_keys:
                 dir_local[0] += 1.0
 
-            f_key_world = np.zeros(3, dtype=np.float64)
+            f_chair_push_world = np.zeros(3, dtype=np.float64)
             if np.linalg.norm(dir_local) > 0:
                 dir_local /= np.linalg.norm(dir_local)
-                f_key_world = KEY_DRIVE_FORCE * (R_yaw @ dir_local)
+                R_heading = yaw_rot_z(yaw_frame if abs(yaw_frame) > 1e-4 else yaw)
+                f_chair_push_world = KEY_PUSH_FORCE * (R_heading @ dir_local)
+                f_chair_push_world[2] = 0.0
 
-            tau_z_key = 0.0
+            tau_z_yaw_key = 0.0
             if "q" in active_keys:
-                tau_z_key += KEY_YAW_TORQUE
+                tau_z_yaw_key += KEY_YAW_TORQUE
             if "e" in active_keys:
-                tau_z_key -= KEY_YAW_TORQUE
+                tau_z_yaw_key -= KEY_YAW_TORQUE
 
-            has_key_drive = (
-                np.linalg.norm(f_key_world) > 0.0 or abs(tau_z_key) > 0.0
-            )
             single_motor_tau = np.zeros(3, dtype=np.float64)
             has_single_motor_key = False
             for key_ch, (m_idx, m_sign) in MOTOR_KEY_MAP.items():
@@ -770,14 +912,6 @@ def main():
                     active_tau = pulse_tau.copy()
                 elif has_single_motor_key:
                     active_tau = single_motor_tau
-                elif has_key_drive:
-                    active_tau = solve_wheel_torques_from_wrench(
-                        f_key_world[:2],
-                        tau_z_key,
-                        r_world,
-                        d_world,
-                        CONT_MOTOR_TORQUE,
-                    )
                 elif ai_enabled and ai_policy is not None:
                     w_frame = data.qvel[9:12]
                     ball_vel = data.qvel[0:3]
@@ -824,9 +958,43 @@ def main():
                         np.clip(np.asarray(action, dtype=np.float64), -1.0, 1.0)
                         * MAX_MOTOR_TORQUE
                     )
+                    if abs(tau_z_yaw_key) > 0.0:
+                        yaw_trim = solve_wheel_torques_from_wrench(
+                            np.zeros(2, dtype=np.float64),
+                            tau_z_yaw_key,
+                            r_world,
+                            d_world,
+                            CONT_MOTOR_TORQUE,
+                        )
+                        active_tau = np.clip(
+                            active_tau + yaw_trim,
+                            -MAX_MOTOR_TORQUE,
+                            MAX_MOTOR_TORQUE,
+                        )
                 elif balance_enabled:
                     active_tau = compute_balance_torques(
                         data, ball_id, frame_id, roll, pitch, r_world, d_world
+                    )
+                    if abs(tau_z_yaw_key) > 0.0:
+                        yaw_trim = solve_wheel_torques_from_wrench(
+                            np.zeros(2, dtype=np.float64),
+                            tau_z_yaw_key,
+                            r_world,
+                            d_world,
+                            CONT_MOTOR_TORQUE,
+                        )
+                        active_tau = np.clip(
+                            active_tau + yaw_trim,
+                            -MAX_MOTOR_TORQUE,
+                            MAX_MOTOR_TORQUE,
+                        )
+                elif abs(tau_z_yaw_key) > 0.0:
+                    active_tau = solve_wheel_torques_from_wrench(
+                        np.zeros(2, dtype=np.float64),
+                        tau_z_yaw_key,
+                        r_world,
+                        d_world,
+                        CONT_MOTOR_TORQUE,
                     )
 
             forces_on_ball = np.zeros((3, 3), dtype=np.float64)
@@ -844,11 +1012,25 @@ def main():
                     data.qfrc_applied[6:9] -= LINEAR_DAMPING * data.qvel[6:9]
                     data.qfrc_applied[9:12] -= ANGULAR_DAMPING * data.qvel[9:12]
 
+                # Apply top-of-chair push / lean force at upper chair height
+                if np.linalg.norm(f_chair_push_world) > 0.0:
+                    p_chair_top = p_frame + np.array(
+                        [0.0, 0.0, CHAIR_PUSH_HEIGHT], dtype=np.float64
+                    )
+                    mujoco.mj_applyFT(
+                        model,
+                        data,
+                        f_chair_push_world,
+                        zero3,
+                        p_chair_top,
+                        frame_id,
+                        data.qfrc_applied,
+                    )
+
                 v_ball_lin = data.qvel[0:3]
                 w_ball = data.qvel[3:6]
                 v_frame_lin = data.qvel[6:9]
                 w_frame = data.qvel[9:12]
-                p_frame = data.xpos[frame_id]
 
                 for i in range(3):
                     r_b = contacts_world[i] - p_ball
@@ -905,7 +1087,17 @@ def main():
 
                 mujoco.mj_step(model, data)
 
-            viewer.cam.azimuth = math.degrees(yaw) + 180.0
+            # Smoothly track chair yaw without jolting across ±180 deg wrap
+            desired_cam_az = wrap_angle_deg(math.degrees(yaw_frame) + 180.0)
+            if cam_yaw_smoothed is None:
+                cam_yaw_smoothed = desired_cam_az
+            else:
+                diff = wrap_angle_deg(desired_cam_az - cam_yaw_smoothed)
+                cam_yaw_smoothed = wrap_angle_deg(
+                    cam_yaw_smoothed + 0.08 * diff
+                )
+
+            viewer.cam.azimuth = cam_yaw_smoothed
             viewer.cam.lookat[:] = p_ball + np.array(
                 [0.0, 0.0, 0.25], dtype=np.float64
             )
@@ -931,6 +1123,7 @@ def main():
             if sleep_time > 0:
                 time.sleep(sleep_time)
 
+    close_picker_gui()
     telem.plot()
 
 
