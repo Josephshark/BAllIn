@@ -47,10 +47,9 @@ CONT_MOTOR_TORQUE = KT_NM_PER_A * I_CONT_FREE_AIR * GEAR_RATIO   # 3.32 Nm
 MAX_MOTOR_TORQUE = KT_NM_PER_A * I_PEAK_3S * GEAR_RATIO          # 6.64 Nm
 
 # Top-of-chair push / lean disturbance force & yaw torque command
-KEY_PUSH_FORCE = 18.0                     # N horizontal push at top of chair from u/j/h/k/f
+KEY_PUSH_FORCE = 18.0                     # N horizontal force at chair top from u/j/h/k/f or 1-6
 CHAIR_PUSH_HEIGHT = 0.55                  # m above frame origin (mimics upper-chair/lean force)
 KEY_YAW_TORQUE = 8.0                      # Nm yaw torque command from q/e
-SINGLE_MOTOR_TORQUE = CONT_MOTOR_TORQUE  # Nm for keys 1/2, 3/4, 5/6
 
 # Wheel spin inertia & damping (independent from ball body)
 WHEEL_INERTIA = 0.005
@@ -73,7 +72,7 @@ HOLD_WINDOW = 0.18
 # Time-scale presets for slow-mo / normal / fast inspection
 TIME_SCALE_PRESETS = (0.05, 0.1, 0.25, 0.5, 1.0, 2.0)
 
-MOTOR_KEY_MAP = {
+WHEEL_PUSH_KEY_MAP = {
     "1": (0, +1.0),
     "2": (0, -1.0),
     "3": (1, +1.0),
@@ -792,9 +791,9 @@ def main():
     print(
         "  q/e: +Z / -Z yaw torque      |  a: toggle AI PPO policy     |  b: toggle balance PD (OFF)"
     )
-    print("Single-Motor Controls (fwd / rev):")
+    print("Wheel-Direction Chair Push Controls (same 18 N top push):")
     print(
-        "  1/2: Motor 0 (+/-)  |  3/4: Motor 1 (+/-)  |  5/6: Motor 2 (+/-)"
+        "  1/2: Wheel 0 direction (+/-)  |  3/4: Wheel 1 direction (+/-)  |  5/6: Wheel 2 direction (+/-)"
     )
     print(
         "  m: toggle motors (ON)      |  t: toggle roof tether (ON)  |  r: reset"
@@ -984,12 +983,23 @@ def main():
             if "f" in active_keys:
                 dir_local[0] += 1.0
 
-            f_chair_push_world = np.zeros(3, dtype=np.float64)
+            push_dir_world = np.zeros(3, dtype=np.float64)
             if np.linalg.norm(dir_local) > 0:
                 dir_local /= np.linalg.norm(dir_local)
                 R_heading = yaw_rot_z(yaw_frame if abs(yaw_frame) > 1e-4 else yaw)
-                f_chair_push_world = KEY_PUSH_FORCE * (R_heading @ dir_local)
-                f_chair_push_world[2] = 0.0
+                push_dir_world = R_heading @ dir_local
+
+            for key_ch, (wheel_idx, push_sign) in WHEEL_PUSH_KEY_MAP.items():
+                if key_ch in active_keys:
+                    push_dir_world += push_sign * d_world[wheel_idx]
+
+            push_dir_world[2] = 0.0
+            f_chair_push_world = np.zeros(3, dtype=np.float64)
+            push_dir_norm = float(np.linalg.norm(push_dir_world))
+            if push_dir_norm > 0.0:
+                f_chair_push_world = (
+                    KEY_PUSH_FORCE * push_dir_world / push_dir_norm
+                )
 
             tau_z_yaw_key = 0.0
             if "q" in active_keys:
@@ -997,22 +1007,10 @@ def main():
             if "e" in active_keys:
                 tau_z_yaw_key -= KEY_YAW_TORQUE
 
-            single_motor_tau = np.zeros(3, dtype=np.float64)
-            has_single_motor_key = False
-            for key_ch, (m_idx, m_sign) in MOTOR_KEY_MAP.items():
-                if key_ch in active_keys:
-                    single_motor_tau[m_idx] += m_sign * SINGLE_MOTOR_TORQUE
-                    has_single_motor_key = True
-            single_motor_tau = np.clip(
-                single_motor_tau, -MAX_MOTOR_TORQUE, MAX_MOTOR_TORQUE
-            )
-
             active_tau = np.zeros(3, dtype=np.float64)
             if motors_enabled:
                 if now <= pulse_end_time:
                     active_tau = pulse_tau.copy()
-                elif has_single_motor_key:
-                    active_tau = single_motor_tau
                 elif ai_enabled and ai_policy is not None:
                     w_frame = data.qvel[9:12]
                     ball_vel = data.qvel[0:3]
