@@ -36,8 +36,9 @@ TILT_DEG = -30.0
 CONTACT_ELEV_DEG = 30.0
 DRIVE_SIGNS = (1.0, 1.0, 1.0)
 
-# --- M8325s 100KV Datasheet Parameters ---
+# --- M8325s 100KV Datasheet & 12S3P Drivetrain Limits ---
 KT_NM_PER_A = 0.083
+MOTOR_KV = 100.0
 I_CONT_FREE_AIR = 40.0    # 3.32 Nm continuous
 I_CONT_FORCED_AIR = 60.0  # 4.98 Nm continuous (forced air)
 I_PEAK_3S = 80.0          # 6.64 Nm peak (3-second)
@@ -45,6 +46,13 @@ GEAR_RATIO = 1.0          # Set > 1.0 if using a gearbox
 
 CONT_MOTOR_TORQUE = KT_NM_PER_A * I_CONT_FREE_AIR * GEAR_RATIO   # 3.32 Nm
 MAX_MOTOR_TORQUE = KT_NM_PER_A * I_PEAK_3S * GEAR_RATIO          # 6.64 Nm
+
+# Runtime capability & derating options (adjust carefully for existing PPO checkpoints)
+ACTIVE_TORQUE_CAP = MAX_MOTOR_TORQUE       # e.g. CONT_MOTOR_TORQUE for continuous-only tests
+MAX_WHEEL_SPEED_RAD_S = 140.0              # Safety wheel-spin cap (rad/s)
+ENABLE_SPEED_DERATING = False              # Optional linear back-EMF torque roll-off at high speed
+NOMINAL_PACK_VOLTAGE = 44.4                # ~12S nominal (3.7V * 12)
+IMU_NOISE_DEFAULT = False                  # Toggle live with 'i' key or 'imu' terminal command
 
 # Top-of-chair push / lean disturbance force & yaw torque command
 KEY_PUSH_FORCE = 18.0                     # N horizontal force at chair top from u/j/h/k/f or 1-6
@@ -82,8 +90,77 @@ WHEEL_PUSH_KEY_MAP = {
 }
 
 
+class IMUSimulator:
+    """Simulates angle jitter, gyro rate noise, turn-on bias, and gyro random walk."""
+
+    def __init__(self, dt: float = 0.002, seed: int = 42):
+        self.rng = np.random.default_rng(seed)
+        self.dt = float(dt)
+        self.angle_noise_std = np.deg2rad([0.012, 0.012, 0.020])
+        self.gyro_noise_std = np.array([0.0002, 0.0002, 0.0003], dtype=np.float64)
+        self.gyro_walk_std = 1e-5
+        self.reset(seed=seed)
+
+    def reset(self, seed: int | None = None):
+        if seed is not None:
+            self.rng = np.random.default_rng(seed)
+        self.angle_bias = np.deg2rad(self.rng.normal(0.0, 0.10, size=3))
+        self.gyro_bias = self.rng.normal(0.0, 0.001, size=3)
+
+    def step(self, true_angles_rad: np.ndarray, true_rates_rad_s: np.ndarray, dt: float | None = None):
+        step_dt = self.dt if dt is None else max(float(dt), 1e-6)
+        self.gyro_bias += self.rng.normal(
+            0.0, self.gyro_walk_std * math.sqrt(step_dt), size=3
+        )
+        self.angle_bias[:2] += self.gyro_bias[:2] * step_dt * 0.2
+
+        meas_angles = (
+            np.asarray(true_angles_rad, dtype=np.float64)
+            + self.angle_bias
+            + self.rng.normal(0.0, self.angle_noise_std)
+        )
+        meas_rates = (
+            np.asarray(true_rates_rad_s, dtype=np.float64)
+            + self.gyro_bias
+            + self.rng.normal(0.0, self.gyro_noise_std)
+        )
+        return meas_angles, meas_rates
+
+
 def wrap_angle_deg(deg: float) -> float:
     return ((deg + 180.0) % 360.0) - 180.0
+
+
+def apply_motor_limits(
+    tau_cmd: np.ndarray,
+    wheel_omegas: np.ndarray,
+    torque_cap: float = ACTIVE_TORQUE_CAP,
+) -> np.ndarray:
+    """Enforce torque cap, optional speed-dependent back-EMF derating, and wheel-speed ceiling."""
+    taus = np.asarray(tau_cmd, dtype=np.float64).copy()
+    cap = max(0.0, float(torque_cap))
+
+    if ENABLE_SPEED_DERATING:
+        # Approximate no-load angular speed from Kv and nominal pack voltage
+        no_load_omega = max(
+            (MOTOR_KV * 2.0 * math.pi / 60.0) * NOMINAL_PACK_VOLTAGE / max(GEAR_RATIO, 1e-6),
+            1e-3,
+        )
+        for i in range(3):
+            speed_ratio = min(abs(float(wheel_omegas[i])) / no_load_omega, 0.95)
+            avail_tau = cap * (1.0 - speed_ratio)
+            taus[i] = float(np.clip(taus[i], -avail_tau, avail_tau))
+    else:
+        taus = np.clip(taus, -cap, cap)
+
+    # Prevent accelerating further past MAX_WHEEL_SPEED_RAD_S in the same direction
+    for i in range(3):
+        if wheel_omegas[i] >= MAX_WHEEL_SPEED_RAD_S and taus[i] > 0.0:
+            taus[i] = 0.0
+        elif wheel_omegas[i] <= -MAX_WHEEL_SPEED_RAD_S and taus[i] < 0.0:
+            taus[i] = 0.0
+
+    return taus
 
 
 def find_synced_drive_model() -> Path | None:
@@ -511,9 +588,16 @@ def draw_wheel_viz(
         )
 
 
-def compute_balance_torques(data, ball_id, frame_id, roll, pitch, r_world, d_world):
+def compute_balance_torques(
+    data,
+    ball_id,
+    roll: float,
+    pitch: float,
+    w_frame: np.ndarray,
+    r_world: np.ndarray,
+    d_world: np.ndarray,
+):
     """Cascaded PD tilt & ball-position controller when 'b' is toggled ON."""
-    w_frame = data.qvel[9:12]
     ball_pos = data.xpos[ball_id]
     ball_vel = data.qvel[0:3]
 
@@ -539,7 +623,7 @@ def compute_balance_torques(data, ball_id, frame_id, roll, pitch, r_world, d_wor
         0.0,
         r_world,
         d_world,
-        MAX_MOTOR_TORQUE,
+        ACTIVE_TORQUE_CAP,
     )
 
 
@@ -557,7 +641,8 @@ def build_ai_obs(
     cmd_wz: float,
 ) -> np.ndarray:
     """Build observation vector matching 16-obs command models, 13-obs, or 12-obs models."""
-    norm_prev_tau = prev_tau / MAX_MOTOR_TORQUE
+    scale = ACTIVE_TORQUE_CAP if ACTIVE_TORQUE_CAP > 1e-6 else MAX_MOTOR_TORQUE
+    norm_prev_tau = np.clip(prev_tau / scale, -1.5, 1.5)
     if expected_dim == 16:
         return np.array(
             [
@@ -648,6 +733,7 @@ def main():
     )
 
     r_local, d_local, a_local = build_local_wheel_frames()
+    imu_sim = IMUSimulator(dt=model.opt.timestep)
 
     ai_policy = None
     ai_enabled = False
@@ -665,6 +751,7 @@ def main():
     motors_enabled = True
     balance_enabled = False
     tether_enabled = True
+    imu_noise_enabled = IMU_NOISE_DEFAULT
     paused = False
     single_step_requested = False
     speed_idx = TIME_SCALE_PRESETS.index(1.0)
@@ -704,9 +791,24 @@ def main():
         )
         print(f"[SPEED] Time scale: {time_scale:.2f}x")
 
+    def reset_sim_state():
+        nonlocal pulse_end_time, cmd_vx, cmd_vy, cmd_wz, yaw
+        mujoco.mj_resetData(model, data)
+        imu_sim.reset()
+        pulse_tau[:] = 0.0
+        pulse_end_time = 0.0
+        prev_tau[:] = 0.0
+        wheel_angles[:] = 0.0
+        wheel_omegas[:] = 0.0
+        cmd_vx = 0.0
+        cmd_vy = 0.0
+        cmd_wz = 0.0
+        yaw = 0.0
+        print("[RESET] Simulation & IMU biases reset (commands zeroed).")
+
     def key_callback(keycode):
-        nonlocal motors_enabled, balance_enabled, ai_enabled, tether_enabled, paused, single_step_requested
-        nonlocal pulse_tau, wheel_angles, wheel_omegas, speed_idx, time_scale, cmd_vx, cmd_vy, cmd_wz
+        nonlocal motors_enabled, balance_enabled, ai_enabled, tether_enabled, imu_noise_enabled
+        nonlocal paused, single_step_requested, speed_idx, time_scale
         ch = chr(keycode).lower() if 0 < keycode < 128 else ""
         if ch == "p":
             paused = not paused
@@ -754,16 +856,13 @@ def main():
             print(
                 f"[MODE] Roof tether: {'ON' if tether_enabled else 'OFF'}"
             )
+        elif ch == "i":
+            imu_noise_enabled = not imu_noise_enabled
+            print(
+                f"[IMU] Noise simulator: {'ON' if imu_noise_enabled else 'OFF'}"
+            )
         elif ch == "r":
-            mujoco.mj_resetData(model, data)
-            pulse_tau[:] = 0.0
-            prev_tau[:] = 0.0
-            wheel_angles[:] = 0.0
-            wheel_omegas[:] = 0.0
-            cmd_vx = 0.0
-            cmd_vy = 0.0
-            cmd_wz = 0.0
-            print("[RESET] Simulation reset (commands zeroed).")
+            reset_sim_state()
         elif ch in (
             "u",
             "j",
@@ -782,7 +881,7 @@ def main():
             held_until[ch] = time.perf_counter() + HOLD_WINDOW
 
     print(
-        f"M8325s 100KV Limits (gear={GEAR_RATIO}x): cont={CONT_MOTOR_TORQUE:.2f} Nm, peak={MAX_MOTOR_TORQUE:.2f} Nm"
+        f"M8325s 100KV Limits (gear={GEAR_RATIO}x): cont={CONT_MOTOR_TORQUE:.2f} Nm, peak={MAX_MOTOR_TORQUE:.2f} Nm, active_cap={ACTIVE_TORQUE_CAP:.2f} Nm"
     )
     print("Top-of-Chair Lean / Push & Yaw Controls (AI stays active):")
     print(
@@ -796,13 +895,13 @@ def main():
         "  1/2: Wheel 0 direction (+/-)  |  3/4: Wheel 1 direction (+/-)  |  5/6: Wheel 2 direction (+/-)"
     )
     print(
-        "  m: toggle motors (ON)      |  t: toggle roof tether (ON)  |  r: reset"
+        f"  m: toggle motors (ON)      |  t: toggle roof tether (ON)  |  i: toggle IMU noise ({'ON' if imu_noise_enabled else 'OFF'})  |  r: reset"
     )
     print("Freeze & Speed Controls:")
     print("  p: freeze/unpause          |  .: single physics step (when frozen)")
     print("  [/]: slower / faster sim speed (0.05x .. 2.0x)")
     print(
-        "  Terminal commands: 'cmd <vx> <vy> <wz>', 'm <t0> <t1> <t2>', 'stop', 'p', 'step', 'speed <mult>', 'pick', 'a', 'b', 't', 'r'"
+        "  Terminal commands: 'cmd <vx> <vy> <wz>', 'm <t0> <t1> <t2>', 'stop', 'p', 'step', 'speed <mult>', 'pick', 'a', 'b', 't', 'i', 'r'"
     )
 
     with mujoco.viewer.launch_passive(
@@ -885,9 +984,7 @@ def main():
                             [float(parts[1]), float(parts[2]), float(parts[3])],
                             dtype=np.float64,
                         )
-                        pulse_tau[:] = np.clip(
-                            taus, -MAX_MOTOR_TORQUE, MAX_MOTOR_TORQUE
-                        )
+                        pulse_tau[:] = apply_motor_limits(taus, wheel_omegas)
                         pulse_end_time = now + PULSE_DURATION
                         motors_enabled = True
                         print(
@@ -932,16 +1029,13 @@ def main():
                     print(
                         f"[MODE] Roof tether: {'ON' if tether_enabled else 'OFF'}"
                     )
+                elif parts[0] == "i":
+                    imu_noise_enabled = not imu_noise_enabled
+                    print(
+                        f"[IMU] Noise simulator: {'ON' if imu_noise_enabled else 'OFF'}"
+                    )
                 elif parts[0] == "r":
-                    mujoco.mj_resetData(model, data)
-                    pulse_tau[:] = 0.0
-                    prev_tau[:] = 0.0
-                    wheel_angles[:] = 0.0
-                    wheel_omegas[:] = 0.0
-                    cmd_vx = 0.0
-                    cmd_vy = 0.0
-                    cmd_wz = 0.0
-                    print("[RESET] Simulation reset (commands zeroed).")
+                    reset_sim_state()
 
             active_keys = {
                 k for k, exp in held_until.items() if exp >= now_wall
@@ -949,9 +1043,26 @@ def main():
 
             R_frame = data.xmat[frame_id].reshape(3, 3)
             z_f = R_frame[:, 2]
-            roll = math.atan2(z_f[1], z_f[2])
-            pitch = math.atan2(-z_f[0], z_f[2])
-            yaw_frame = math.atan2(R_frame[1, 0], R_frame[0, 0])
+            true_roll = math.atan2(z_f[1], z_f[2])
+            true_pitch = math.atan2(-z_f[0], z_f[2])
+            true_yaw_frame = math.atan2(R_frame[1, 0], R_frame[0, 0])
+            true_w_frame = data.qvel[9:12].copy()
+
+            if imu_noise_enabled:
+                noisy_angles, noisy_rates = imu_sim.step(
+                    np.array([true_roll, true_pitch, true_yaw_frame], dtype=np.float64),
+                    true_w_frame,
+                    dt=model.opt.timestep,
+                )
+                roll, pitch, yaw_frame = (
+                    float(noisy_angles[0]),
+                    float(noisy_angles[1]),
+                    float(noisy_angles[2]),
+                )
+                w_frame = noisy_rates
+            else:
+                roll, pitch, yaw_frame = true_roll, true_pitch, true_yaw_frame
+                w_frame = true_w_frame
 
             r_world = (R_frame @ r_local.T).T
             d_world = (R_frame @ d_local.T).T
@@ -1010,9 +1121,8 @@ def main():
             active_tau = np.zeros(3, dtype=np.float64)
             if motors_enabled:
                 if now <= pulse_end_time:
-                    active_tau = pulse_tau.copy()
+                    active_tau = apply_motor_limits(pulse_tau, wheel_omegas)
                 elif ai_enabled and ai_policy is not None:
-                    w_frame = data.qvel[9:12]
                     ball_vel = data.qvel[0:3]
                     expected_dim = ai_policy.observation_space.shape[0]
                     obs = build_ai_obs(
@@ -1029,9 +1139,9 @@ def main():
                         cmd_wz,
                     )
                     action, _ = ai_policy.predict(obs, deterministic=True)
-                    active_tau = (
+                    raw_tau = (
                         np.clip(np.asarray(action, dtype=np.float64), -1.0, 1.0)
-                        * MAX_MOTOR_TORQUE
+                        * ACTIVE_TORQUE_CAP
                     )
                     if abs(tau_z_yaw_key) > 0.0:
                         yaw_trim = solve_wheel_torques_from_wrench(
@@ -1039,16 +1149,13 @@ def main():
                             tau_z_yaw_key,
                             r_world,
                             d_world,
-                            CONT_MOTOR_TORQUE,
+                            min(CONT_MOTOR_TORQUE, ACTIVE_TORQUE_CAP),
                         )
-                        active_tau = np.clip(
-                            active_tau + yaw_trim,
-                            -MAX_MOTOR_TORQUE,
-                            MAX_MOTOR_TORQUE,
-                        )
+                        raw_tau = raw_tau + yaw_trim
+                    active_tau = apply_motor_limits(raw_tau, wheel_omegas)
                 elif balance_enabled:
-                    active_tau = compute_balance_torques(
-                        data, ball_id, frame_id, roll, pitch, r_world, d_world
+                    raw_tau = compute_balance_torques(
+                        data, ball_id, roll, pitch, w_frame, r_world, d_world
                     )
                     if abs(tau_z_yaw_key) > 0.0:
                         yaw_trim = solve_wheel_torques_from_wrench(
@@ -1056,27 +1163,25 @@ def main():
                             tau_z_yaw_key,
                             r_world,
                             d_world,
-                            CONT_MOTOR_TORQUE,
+                            min(CONT_MOTOR_TORQUE, ACTIVE_TORQUE_CAP),
                         )
-                        active_tau = np.clip(
-                            active_tau + yaw_trim,
-                            -MAX_MOTOR_TORQUE,
-                            MAX_MOTOR_TORQUE,
-                        )
+                        raw_tau = raw_tau + yaw_trim
+                    active_tau = apply_motor_limits(raw_tau, wheel_omegas)
                 elif abs(tau_z_yaw_key) > 0.0:
-                    active_tau = solve_wheel_torques_from_wrench(
+                    raw_tau = solve_wheel_torques_from_wrench(
                         np.zeros(2, dtype=np.float64),
                         tau_z_yaw_key,
                         r_world,
                         d_world,
-                        CONT_MOTOR_TORQUE,
+                        min(CONT_MOTOR_TORQUE, ACTIVE_TORQUE_CAP),
                     )
+                    active_tau = apply_motor_limits(raw_tau, wheel_omegas)
 
             forces_on_ball = np.zeros((3, 3), dtype=np.float64)
 
             if advance_sim:
                 prev_tau = active_tau.copy()
-                telem.record(now, roll, pitch, p_ball, active_tau)
+                telem.record(now, true_roll, true_pitch, p_ball, active_tau)
 
                 data.xfrc_applied[:] = 0.0
                 data.qfrc_applied[:] = 0.0
@@ -1105,14 +1210,14 @@ def main():
                 v_ball_lin = data.qvel[0:3]
                 w_ball = data.qvel[3:6]
                 v_frame_lin = data.qvel[6:9]
-                w_frame = data.qvel[9:12]
+                w_frame_true = data.qvel[9:12]
 
                 for i in range(3):
                     r_b = contacts_world[i] - p_ball
                     r_f = contacts_world[i] - p_frame
 
                     v_b_pt = v_ball_lin + np.cross(w_ball, r_b)
-                    v_f_pt = v_frame_lin + np.cross(w_frame, r_f)
+                    v_f_pt = v_frame_lin + np.cross(w_frame_true, r_f)
                     v_rel = v_b_pt - v_f_pt
 
                     v_drive = float(np.dot(v_rel, d_world[i]))
@@ -1163,7 +1268,7 @@ def main():
                 mujoco.mj_step(model, data)
 
             # Smoothly track chair yaw without jolting across ±180 deg wrap
-            desired_cam_az = wrap_angle_deg(math.degrees(yaw_frame) + 180.0)
+            desired_cam_az = wrap_angle_deg(math.degrees(true_yaw_frame) + 180.0)
             if cam_yaw_smoothed is None:
                 cam_yaw_smoothed = desired_cam_az
             else:
