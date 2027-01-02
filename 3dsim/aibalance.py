@@ -1,3 +1,5 @@
+import argparse
+from collections import deque
 import math
 from pathlib import Path
 import queue
@@ -11,6 +13,8 @@ import mujoco
 import mujoco.viewer
 import numpy as np
 
+from classical_ballbot import CascadedBallbotConfig, CascadedBallbotController
+
 try:
     from stable_baselines3 import PPO
 
@@ -23,12 +27,20 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 XML_PATH = str(SCRIPT_DIR / "models" / "ball_stage2.xml")
 
 # --- Google Drive Desktop Paths ---
+DRIVE_REL_V5_MODEL_PATH = Path("ballbot_rl_lean_v5_fresh") / "ppo_ballbot_lean_v5_fresh.zip"
+DRIVE_REL_V5_CHECKPOINT_DIR = Path("ballbot_rl_lean_v5_fresh") / "checkpoints"
+DRIVE_REL_V4_MODEL_PATH = Path("ballbot_rl_lean_v4") / "ppo_ballbot_lean_v4.zip"
+DRIVE_REL_V4_CHECKPOINT_DIR = Path("ballbot_rl_lean_v4") / "checkpoints"
+DRIVE_REL_V3_MODEL_PATH = Path("ballbot_rl_lean_v3") / "ppo_ballbot_lean_v3.zip"
+DRIVE_REL_V3_CHECKPOINT_DIR = Path("ballbot_rl_lean_v3") / "checkpoints"
 DRIVE_REL_LEAN_MODEL_PATH = Path("ballbot_rl_lean") / "ppo_ballbot_lean_balance.zip"
 DRIVE_REL_LEAN_CHECKPOINT_DIR = Path("ballbot_rl_lean") / "checkpoints"
+DRIVE_REL_V2_MODEL_PATH = Path("ballbot_rl_lean_v2") / "ppo_ballbot_lean_v2.zip"
+DRIVE_REL_V2_CHECKPOINT_DIR = Path("ballbot_rl_lean_v2") / "checkpoints"
 DRIVE_REL_MODEL_PATH = Path("ballbot_rl") / "ppo_ballbot_yaw_long.zip"
 DRIVE_REL_FALLBACK_MODEL = Path("ballbot_rl") / "ppo_ballbot_untethered.zip"
 DRIVE_REL_CHECKPOINT_DIR = Path("ballbot_rl") / "checkpoints"
-LOCAL_MODEL_CACHE = SCRIPT_DIR / "ppo_ballbot_lean_balance.zip"
+LOCAL_MODEL_CACHE = SCRIPT_DIR / "ppo_ballbot_lean_v5_fresh.zip"
 
 # --- Geometry & Drivetrain Parameters ---
 BALL_RADIUS = 0.30
@@ -52,12 +64,14 @@ MAX_MOTOR_TORQUE = KT_NM_PER_A * I_PEAK_3S * GEAR_RATIO          # 6.64 Nm
 # Runtime capability & derating options
 ACTIVE_TORQUE_CAP = MAX_MOTOR_TORQUE       # e.g. CONT_MOTOR_TORQUE or 2.0 for bench/Arduino tests
 LEAN_POLICY_TORQUE_SCALE = CONT_MOTOR_TORQUE  # Matches Colab BallbotLeanBalanceEnv default
-WHEEL_SPEED_NORM_RAD_S = 40.0              # Matches Colab BallbotLeanBalanceEnv w_norm scale
+WHEEL_SPEED_NORM_RAD_S = 40.0              # Matches Colab w_norm scale
 MAX_WHEEL_SPEED_RAD_S = 140.0              # Safety wheel-spin cap (rad/s)
 ENABLE_SPEED_DERATING = False              # Optional linear back-EMF torque roll-off at high speed
 NOMINAL_PACK_VOLTAGE = 44.4                # ~12S nominal (3.7V * 12)
 IMU_NOISE_DEFAULT = False                  # Toggle live with 'i' key or 'imu' terminal command
 TETHER_DEFAULT = False                     # Start untethered to match lean-balance training
+STACK_SIZE = 3                             # 3 x 12 = 36-D (v4/v5), 3 x 13 = 39-D (v3)
+HUD_PERIOD_S = 0.5                         # Console telemetry printout interval
 
 # Top-of-chair push / lean disturbance force & yaw torque command
 KEY_PUSH_FORCE = 18.0                     # N horizontal force at chair top from u/j/h/k/f or 1-6
@@ -132,8 +146,40 @@ class IMUSimulator:
         return meas_angles, meas_rates
 
 
-def wrap_angle_deg(deg: float) -> float:
-    return ((deg + 180.0) % 360.0) - 180.0
+class FrameStacker:
+    """Mirrors SB3 VecFrameStack(n_stack=3) for fixed-width base observations."""
+
+    def __init__(self, n_stack: int = STACK_SIZE):
+        self.n_stack = int(n_stack)
+        self.buf: deque[np.ndarray] = deque(maxlen=self.n_stack)
+
+    def reset(self, initial_obs: np.ndarray):
+        obs = np.asarray(initial_obs, dtype=np.float32).reshape(-1)
+        self.buf.clear()
+        for _ in range(self.n_stack):
+            self.buf.append(obs.copy())
+
+    def push_and_get(self, obs_vec: np.ndarray) -> np.ndarray:
+        obs = np.asarray(obs_vec, dtype=np.float32).reshape(-1)
+        if len(self.buf) < self.n_stack:
+            self.reset(obs)
+        else:
+            self.buf.append(obs)
+        return np.concatenate(list(self.buf), axis=0).astype(np.float32)
+
+
+def resolve_frame_omega_slice(model: mujoco.MjModel, frame_id: int):
+    jnt_id = int(model.body_jntadr[frame_id])
+    if jnt_id >= 0 and model.jnt_type[jnt_id] == mujoco.mjtJoint.mjJNT_FREE:
+        v_adr = int(model.jnt_dofadr[jnt_id])
+        return slice(v_adr + 3, v_adr + 6)
+    return None
+
+
+def get_frame_omega(model: mujoco.MjModel, data: mujoco.MjData, frame_id: int, frame_w_slice) -> np.ndarray:
+    if frame_w_slice is not None:
+        return data.qvel[frame_w_slice].copy()
+    return data.cvel[frame_id, 0:3].copy()
 
 
 def rotmat_to_quat_wxyz(R: np.ndarray) -> np.ndarray:
@@ -188,7 +234,7 @@ def _latest_zip(ckpt_dir: Path, glob_pat: str = "*.zip") -> Path | None:
 
 
 def find_synced_drive_model() -> Path | None:
-    """Find latest lean-balance checkpoint/model first, then legacy Drive models."""
+    """Find latest v5/v4/v3/v2/lean checkpoint/model first, then legacy Drive models."""
     candidate_roots = [
         Path.home() / "Google Drive" / "My Drive",
         Path.home() / "Google Drive",
@@ -206,6 +252,19 @@ def find_synced_drive_model() -> Path | None:
     for root in candidate_roots:
         if not root.exists():
             continue
+        for ckpt_dir, exact_rel in (
+            (DRIVE_REL_V5_CHECKPOINT_DIR, DRIVE_REL_V5_MODEL_PATH),
+            (DRIVE_REL_V4_CHECKPOINT_DIR, DRIVE_REL_V4_MODEL_PATH),
+            (DRIVE_REL_V3_CHECKPOINT_DIR, DRIVE_REL_V3_MODEL_PATH),
+            (DRIVE_REL_V2_CHECKPOINT_DIR, DRIVE_REL_V2_MODEL_PATH),
+        ):
+            ckpt = _latest_zip(root / ckpt_dir)
+            if ckpt is not None:
+                return ckpt
+            exact = root / exact_rel
+            if exact.exists():
+                return exact
+
         lean_ckpt = _latest_zip(root / DRIVE_REL_LEAN_CHECKPOINT_DIR, "*lean*.zip") or _latest_zip(
             root / DRIVE_REL_LEAN_CHECKPOINT_DIR
         )
@@ -244,6 +303,12 @@ def resolve_ai_policy_path() -> Path | None:
     return local_zips[0] if local_zips else None
 
 
+def policy_torque_scale_for_dim(obs_dim: int) -> float:
+    if obs_dim in (12 * STACK_SIZE, 13 * STACK_SIZE, 13):
+        return LEAN_POLICY_TORQUE_SCALE
+    return ACTIVE_TORQUE_CAP
+
+
 def load_ppo_model(zip_path: Path):
     """Safely load a PPO checkpoint/model from disk."""
     if not SB3_AVAILABLE:
@@ -253,8 +318,15 @@ def load_ppo_model(zip_path: Path):
         return None
     try:
         loaded = PPO.load(str(zip_path), device="cpu")
-        obs_dim = loaded.observation_space.shape[0]
-        mode_hint = "lean-balance (quat+wheels)" if obs_dim == 13 else f"{obs_dim}-obs"
+        obs_dim = int(loaded.observation_space.shape[0])
+        if obs_dim == 12 * STACK_SIZE:
+            mode_hint = f"yaw-invariant stacked ({STACK_SIZE}x12)"
+        elif obs_dim == 13 * STACK_SIZE:
+            mode_hint = f"v3 stacked ({STACK_SIZE}x13)"
+        elif obs_dim == 13:
+            mode_hint = "v2 lean-balance (quat+wheels)"
+        else:
+            mode_hint = f"{obs_dim}-obs"
         print(f"[AI] Loaded PPO model ({obs_dim} obs, {mode_hint}) from {zip_path}")
         return loaded
     except Exception as exc:
@@ -446,26 +518,6 @@ def yaw_rot_z(yaw: float) -> np.ndarray:
     return np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
 
 
-def solve_wheel_torques_from_wrench(
-    f_des_xy: np.ndarray,
-    tau_z_des: float,
-    r_world: np.ndarray,
-    d_world: np.ndarray,
-    torque_limit: float,
-) -> np.ndarray:
-    """Map desired horizontal ball force (Fx, Fy) and yaw torque (Tz) to 3 wheel torques."""
-    B = np.zeros((3, 3), dtype=np.float64)
-    for i in range(3):
-        B[0, i] = d_world[i, 0]
-        B[1, i] = d_world[i, 1]
-        B[2, i] = np.cross(r_world[i], d_world[i])[2]
-
-    w_des = np.array([f_des_xy[0], f_des_xy[1], tau_z_des], dtype=np.float64)
-    f_wheels = np.linalg.pinv(B) @ w_des
-    tau_wheels = f_wheels * WHEEL_RADIUS
-    return np.clip(tau_wheels, -torque_limit, torque_limit)
-
-
 def rod_basis_from_axis(axis: np.ndarray) -> np.ndarray:
     """Build a 3x3 rotation matrix whose local +Z aligns with `axis` safely."""
     axis_arr = np.asarray(axis, dtype=np.float64)
@@ -563,35 +615,88 @@ def draw_wheel_viz(scn, contacts, spin_axes, drive_dirs, forces_on_ball, wheel_a
         draw_vector(scn, p, forces_on_ball[i] * 0.015, [1.0, 0.55, 0.05, 0.95], radius=0.0065)
 
 
-def compute_balance_torques(data, ball_id, roll: float, pitch: float, w_frame: np.ndarray, r_world: np.ndarray, d_world: np.ndarray):
-    """Cascaded PD tilt & ball-position controller when 'b' is toggled ON."""
-    ball_pos = data.xpos[ball_id]
-    ball_vel = data.qvel[0:3]
+def maybe_log_angles_hud(
+    now_wall: float,
+    last_print_ref: list[float],
+    sim_time: float,
+    true_roll: float,
+    true_pitch: float,
+    true_yaw: float,
+    w_frame: np.ndarray,
+    p_ball: np.ndarray,
+    active_tau: np.ndarray,
+    control_mode: str,
+    period_s: float = HUD_PERIOD_S,
+):
+    if now_wall - last_print_ref[0] < period_s:
+        return
+    last_print_ref[0] = now_wall
+    ball_roll_deg = math.degrees(float(p_ball[1]) / BALL_RADIUS)
+    ball_pitch_deg = math.degrees(float(p_ball[0]) / BALL_RADIUS)
+    print(
+        f"[t={sim_time:5.2f}s mode={control_mode.upper():2s}] "
+        f"frame(r={math.degrees(true_roll):+5.1f}°, p={math.degrees(true_pitch):+5.1f}°, y={math.degrees(true_yaw):+6.1f}°) "
+        f"ball(r={ball_roll_deg:+5.1f}°, p={ball_pitch_deg:+5.1f}°, xy={p_ball[0]:+.2f},{p_ball[1]:+.2f}m) "
+        f"w_z={w_frame[2]:+.2f} |tau|_max={np.max(np.abs(active_tau)):.2f}Nm"
+    )
 
-    kp_pos, kd_pos = 0.22, 0.18
-    max_lean = 0.14
 
-    des_roll = np.clip(-kp_pos * ball_pos[1] - kd_pos * ball_vel[1], -max_lean, max_lean)
-    des_pitch = np.clip(kp_pos * ball_pos[0] + kd_pos * ball_vel[0], -max_lean, max_lean)
+def build_base_12_obs(
+    R_frame: np.ndarray,
+    w_frame: np.ndarray,
+    wheel_omegas: np.ndarray,
+    prev_tau: np.ndarray,
+    torque_scale: float = LEAN_POLICY_TORQUE_SCALE,
+) -> np.ndarray:
+    """Yaw-invariant 12-D body-frame gravity-vector observation for v4/v5."""
+    denom = max(float(torque_scale), 1e-6)
+    norm_prev_tau = np.clip(prev_tau / denom, -1.5, 1.5)
+    g_body = np.asarray(R_frame, dtype=np.float64).reshape(3, 3).T @ np.array(
+        [0.0, 0.0, -1.0], dtype=np.float64
+    )
+    w_norm = np.clip(np.asarray(wheel_omegas, dtype=np.float64) / WHEEL_SPEED_NORM_RAD_S, -5.0, 5.0)
+    return np.array(
+        [
+            g_body[0], g_body[1], g_body[2],
+            w_frame[0], w_frame[1], w_frame[2],
+            w_norm[0], w_norm[1], w_norm[2],
+            norm_prev_tau[0], norm_prev_tau[1], norm_prev_tau[2],
+        ],
+        dtype=np.float32,
+    )
 
-    roll_err = roll - des_roll
-    pitch_err = pitch - des_pitch
 
-    kp_tilt, kd_tilt = 170.0, 68.0
-    fx_des = -kp_tilt * pitch_err - kd_tilt * w_frame[1]
-    fy_des = kp_tilt * roll_err - kd_tilt * w_frame[0]
-
-    return solve_wheel_torques_from_wrench(
-        np.array([fx_des, fy_des], dtype=np.float64),
-        0.0,
-        r_world,
-        d_world,
-        ACTIVE_TORQUE_CAP,
+def build_base_13_obs(
+    quat_frame: np.ndarray,
+    w_frame: np.ndarray,
+    wheel_omegas: np.ndarray,
+    prev_tau: np.ndarray,
+    torque_scale: float = LEAN_POLICY_TORQUE_SCALE,
+) -> np.ndarray:
+    denom = max(float(torque_scale), 1e-6)
+    norm_prev_tau = np.clip(prev_tau / denom, -1.5, 1.5)
+    q = np.asarray(quat_frame, dtype=np.float64).copy()
+    qn = float(np.linalg.norm(q))
+    q = q / qn if qn > 1e-8 else np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64)
+    if q[0] < 0.0:
+        q = -q
+    w_norm = np.clip(np.asarray(wheel_omegas, dtype=np.float64) / WHEEL_SPEED_NORM_RAD_S, -5.0, 5.0)
+    return np.array(
+        [
+            q[0], q[1], q[2], q[3],
+            w_frame[0], w_frame[1], w_frame[2],
+            w_norm[0], w_norm[1], w_norm[2],
+            norm_prev_tau[0], norm_prev_tau[1], norm_prev_tau[2],
+        ],
+        dtype=np.float32,
     )
 
 
 def build_ai_obs(
     expected_dim: int,
+    stacker12: FrameStacker,
+    stacker13: FrameStacker,
+    R_frame: np.ndarray,
     quat_frame: np.ndarray,
     roll: float,
     pitch: float,
@@ -606,73 +711,39 @@ def build_ai_obs(
     cmd_wz: float,
     torque_scale: float = LEAN_POLICY_TORQUE_SCALE,
 ) -> np.ndarray:
-    """Build observation matching 13-D lean-balance (quat+wheels), 16-D cmd, or legacy 12-D models."""
-    denom = max(float(torque_scale), 1e-6)
-    norm_prev_tau = np.clip(prev_tau / denom, -1.5, 1.5)
+    """Build obs for 36-D v4/v5, 39-D v3, 13-D v2, 16-D cmd, or legacy 12-D models."""
+    if expected_dim == 12 * STACK_SIZE:
+        obs12 = build_base_12_obs(R_frame, w_frame, wheel_omegas, prev_tau, torque_scale=torque_scale)
+        return stacker12.push_and_get(obs12)
+
+    if expected_dim == 13 * STACK_SIZE:
+        obs13 = build_base_13_obs(quat_frame, w_frame, wheel_omegas, prev_tau, torque_scale=torque_scale)
+        return stacker13.push_and_get(obs13)
 
     if expected_dim == 13:
-        q = np.asarray(quat_frame, dtype=np.float64).copy()
-        qn = float(np.linalg.norm(q))
-        q = q / qn if qn > 1e-8 else np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64)
-        if q[0] < 0.0:
-            q = -q
-        w_norm = np.clip(np.asarray(wheel_omegas, dtype=np.float64) / WHEEL_SPEED_NORM_RAD_S, -5.0, 5.0)
-        return np.array(
-            [
-                q[0],
-                q[1],
-                q[2],
-                q[3],
-                w_frame[0],
-                w_frame[1],
-                w_frame[2],
-                w_norm[0],
-                w_norm[1],
-                w_norm[2],
-                norm_prev_tau[0],
-                norm_prev_tau[1],
-                norm_prev_tau[2],
-            ],
-            dtype=np.float32,
-        )
+        return build_base_13_obs(quat_frame, w_frame, wheel_omegas, prev_tau, torque_scale=torque_scale)
+
+    denom = max(float(torque_scale), 1e-6)
+    norm_prev_tau = np.clip(prev_tau / denom, -1.5, 1.5)
 
     if expected_dim == 16:
         return np.array(
             [
-                roll,
-                pitch,
-                yaw_frame,
-                w_frame[0],
-                w_frame[1],
-                w_frame[2],
-                p_ball[0],
-                p_ball[1],
-                ball_vel[0],
-                ball_vel[1],
-                norm_prev_tau[0],
-                norm_prev_tau[1],
-                norm_prev_tau[2],
-                cmd_vx,
-                cmd_vy,
-                cmd_wz,
+                roll, pitch, yaw_frame,
+                w_frame[0], w_frame[1], w_frame[2],
+                p_ball[0], p_ball[1], ball_vel[0], ball_vel[1],
+                norm_prev_tau[0], norm_prev_tau[1], norm_prev_tau[2],
+                cmd_vx, cmd_vy, cmd_wz,
             ],
             dtype=np.float32,
         )
 
     return np.array(
         [
-            roll,
-            pitch,
-            w_frame[0],
-            w_frame[1],
-            w_frame[2],
-            p_ball[0],
-            p_ball[1],
-            ball_vel[0],
-            ball_vel[1],
-            norm_prev_tau[0],
-            norm_prev_tau[1],
-            norm_prev_tau[2],
+            roll, pitch,
+            w_frame[0], w_frame[1], w_frame[2],
+            p_ball[0], p_ball[1], ball_vel[0], ball_vel[1],
+            norm_prev_tau[0], norm_prev_tau[1], norm_prev_tau[2],
         ],
         dtype=np.float32,
     )
@@ -698,36 +769,66 @@ def stdin_reader(cmd_queue: queue.Queue):
 
 
 def main():
-    model = mujoco.MjModel.from_xml_path(XML_PATH)
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--model", type=str, default=None)
+    parser.add_argument("--xml", type=str, default=None)
+    parser.add_argument("--hud", action="store_true", help="Print periodic ball/frame angle HUD")
+    parser.add_argument(
+        "--mode",
+        type=str,
+        choices=("off", "ai", "classical"),
+        default=None,
+        help="Initial controller mode (defaults to ai if model loaded, else off)",
+    )
+    args = parser.parse_args()
+
+    xml_path = args.xml or XML_PATH
+    model = mujoco.MjModel.from_xml_path(xml_path)
     data = mujoco.MjData(model)
 
     ball_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "ball")
     frame_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "frame")
     tether_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_TENDON, "roof_tether")
+    frame_w_slice = resolve_frame_omega_slice(model, frame_id)
 
     r_local, d_local, a_local = build_local_wheel_frames()
     imu_sim = IMUSimulator(dt=model.opt.timestep)
+    stacker12 = FrameStacker(n_stack=STACK_SIZE)
+    stacker13 = FrameStacker(n_stack=STACK_SIZE)
+    classical_ctrl = CascadedBallbotController(
+        CascadedBallbotConfig(
+            wheel_radius=WHEEL_RADIUS,
+            ball_radius=BALL_RADIUS,
+            max_wheel_torque_nm=ACTIVE_TORQUE_CAP,
+        )
+    )
 
     ai_policy = None
-    ai_enabled = False
     policy_torque_scale = LEAN_POLICY_TORQUE_SCALE
-    policy_path = resolve_ai_policy_path()
-    if policy_path is not None:
+    policy_path = Path(args.model) if args.model else resolve_ai_policy_path()
+    if policy_path is not None and policy_path.exists():
         ai_policy = load_ppo_model(policy_path)
         if ai_policy is not None:
-            if "roam" in policy_path.stem.lower() and ai_policy.observation_space.shape[0] == 13:
-                print("[AI] WARNING: Legacy roam 13-obs model detected; lean-balance expects quat+wheel obs.")
-            print("[AI] Press 'a' or use the Model Picker button to switch models.")
+            policy_torque_scale = policy_torque_scale_for_dim(int(ai_policy.observation_space.shape[0]))
+            print("[AI] Press 'a' for AI, 'c' for classical, or use the Model Picker button.")
     else:
         print("[AI] No Drive/local PPO model found yet.")
+
+    if args.mode == "ai" and ai_policy is None:
+        print("[AI] Requested --mode ai, but no PPO model loaded; starting in OFF.")
+        control_mode = "off"
+    elif args.mode is not None:
+        control_mode = args.mode
+    else:
+        control_mode = "ai" if ai_policy is not None else "off"
 
     held_until = {}
     yaw = 0.0
     cam_yaw_smoothed = None
     motors_enabled = True
-    balance_enabled = False
     tether_enabled = TETHER_DEFAULT
     imu_noise_enabled = IMU_NOISE_DEFAULT
+    hud_enabled = bool(args.hud)
     paused = False
     single_step_requested = False
     speed_idx = TIME_SCALE_PRESETS.index(1.0)
@@ -746,6 +847,7 @@ def main():
     pulse_end_time = 0.0
     prev_tau = np.zeros(3, dtype=np.float64)
     zero3 = np.zeros(3, dtype=np.float64)
+    last_hud_print = [0.0]
 
     cmd_queue = queue.Queue()
     picker_queue = queue.Queue()
@@ -755,15 +857,19 @@ def main():
         picker_queue, policy_path.name if policy_path is not None else "None"
     )
 
-    def set_speed_value(new_scale: float):
-        nonlocal time_scale, speed_idx
-        time_scale = float(np.clip(new_scale, 0.01, 5.0))
-        speed_idx = min(range(len(TIME_SCALE_PRESETS)), key=lambda i: abs(TIME_SCALE_PRESETS[i] - time_scale))
-        print(f"[SPEED] Time scale: {time_scale:.2f}x")
+    def seed_stackers_from_current_state():
+        R_f = data.xmat[frame_id].reshape(3, 3)
+        q_f = rotmat_to_quat_wxyz(R_f)
+        w_f = get_frame_omega(model, data, frame_id, frame_w_slice)
+        obs12 = build_base_12_obs(R_f, w_f, wheel_omegas, prev_tau, torque_scale=policy_torque_scale)
+        obs13 = build_base_13_obs(q_f, w_f, wheel_omegas, prev_tau, torque_scale=policy_torque_scale)
+        stacker12.reset(obs12)
+        stacker13.reset(obs13)
 
     def reset_sim_state():
         nonlocal pulse_end_time, cmd_vx, cmd_vy, cmd_wz, yaw
         mujoco.mj_resetData(model, data)
+        mujoco.mj_forward(model, data)
         set_tether_state(model, tether_id, tether_enabled)
         imu_sim.reset()
         pulse_tau[:] = 0.0
@@ -775,10 +881,13 @@ def main():
         cmd_vy = 0.0
         cmd_wz = 0.0
         yaw = 0.0
-        print("[RESET] Simulation & IMU biases reset (commands zeroed).")
+        classical_ctrl.reset(0.0)
+        telem.clear()
+        seed_stackers_from_current_state()
+        print("[RESET] Simulation, IMU biases, classical state, frame stacks, and telemetry cleared.")
 
     def key_callback(keycode):
-        nonlocal motors_enabled, balance_enabled, ai_enabled, tether_enabled, imu_noise_enabled
+        nonlocal motors_enabled, control_mode, tether_enabled, imu_noise_enabled, hud_enabled
         nonlocal paused, single_step_requested, speed_idx, time_scale
         ch = chr(keycode).lower() if 0 < keycode < 128 else ""
         if ch == "p":
@@ -787,7 +896,6 @@ def main():
         elif ch == ".":
             paused = True
             single_step_requested = True
-            print("[STEP] Stepping 1 physics frame.")
         elif ch == "[":
             speed_idx = max(0, speed_idx - 1)
             time_scale = TIME_SCALE_PRESETS[speed_idx]
@@ -799,22 +907,37 @@ def main():
         elif ch == "m":
             motors_enabled = not motors_enabled
             if not motors_enabled:
+                control_mode = "off"
                 pulse_tau[:] = 0.0
                 wheel_omegas[:] = 0.0
-            print(f"[MODE] Motors: {'ON' if motors_enabled else 'OFF'}")
+            seed_stackers_from_current_state()
+            print(f"[MODE] Motors: {'ON' if motors_enabled else 'OFF'} | Controller: {control_mode.upper()}")
         elif ch == "a":
             if ai_policy is None:
                 print("[AI] No PPO model loaded.")
+            elif control_mode == "ai":
+                control_mode = "off"
+                seed_stackers_from_current_state()
+                print("[MODE] Controller: OFF")
             else:
-                ai_enabled = not ai_enabled
-                if ai_enabled:
-                    balance_enabled = False
-                print(f"[MODE] AI PPO policy: {'ON' if ai_enabled else 'OFF'}")
-        elif ch == "b":
-            balance_enabled = not balance_enabled
-            if balance_enabled:
-                ai_enabled = False
-            print(f"[MODE] Balance controller: {'ON' if balance_enabled else 'OFF'}")
+                motors_enabled = True
+                control_mode = "ai"
+                seed_stackers_from_current_state()
+                telem.clear()
+                print("[MODE] Controller: AI")
+        elif ch == "c":
+            if control_mode == "classical":
+                control_mode = "off"
+                seed_stackers_from_current_state()
+                print("[MODE] Controller: OFF")
+            else:
+                motors_enabled = True
+                control_mode = "classical"
+                R_f = data.xmat[frame_id].reshape(3, 3)
+                classical_ctrl.reset(math.atan2(R_f[1, 0], R_f[0, 0]))
+                seed_stackers_from_current_state()
+                telem.clear()
+                print("[MODE] Controller: CLASSICAL")
         elif ch == "t":
             tether_enabled = not tether_enabled
             set_tether_state(model, tether_id, tether_enabled)
@@ -822,308 +945,316 @@ def main():
         elif ch == "i":
             imu_noise_enabled = not imu_noise_enabled
             print(f"[IMU] Noise simulator: {'ON' if imu_noise_enabled else 'OFF'}")
+        elif ch == "v":
+            hud_enabled = not hud_enabled
+            print(f"[HUD] Angle telemetry printout: {'ON' if hud_enabled else 'OFF'}")
         elif ch == "r":
             reset_sim_state()
         elif ch in ("u", "j", "h", "k", "q", "e", "f", "1", "2", "3", "4", "5", "6"):
             held_until[ch] = time.perf_counter() + HOLD_WINDOW
 
     def load_selected_model(chosen: Path):
-        nonlocal ai_policy, policy_path, ai_enabled, balance_enabled, policy_torque_scale
+        nonlocal ai_policy, policy_path, control_mode, motors_enabled, policy_torque_scale
         loaded = load_ppo_model(chosen)
         if loaded is not None:
             ai_policy = loaded
             policy_path = chosen
-            policy_torque_scale = (
-                LEAN_POLICY_TORQUE_SCALE if loaded.observation_space.shape[0] == 13 else ACTIVE_TORQUE_CAP
-            )
-            ai_enabled = True
-            balance_enabled = False
+            policy_torque_scale = policy_torque_scale_for_dim(int(loaded.observation_space.shape[0]))
+            motors_enabled = True
+            control_mode = "ai"
             prev_tau[:] = 0.0
+            seed_stackers_from_current_state()
             set_picker_label(f"Active: {chosen.name}")
-            print(f"[AI] Switched to {chosen.name} (AI policy ON, scale={policy_torque_scale:.2f} Nm)")
+            print(f"[AI] Switched to {chosen.name} (Controller: AI, scale={policy_torque_scale:.2f} Nm)")
 
+    seed_stackers_from_current_state()
     print(
-        f"M8325s 100KV Limits (gear={GEAR_RATIO}x): cont={CONT_MOTOR_TORQUE:.2f} Nm, peak={MAX_MOTOR_TORQUE:.2f} Nm, active_cap={ACTIVE_TORQUE_CAP:.2f} Nm"
+        f"M8325s 100KV Limits: cont={CONT_MOTOR_TORQUE:.2f} Nm, peak={MAX_MOTOR_TORQUE:.2f} Nm, cap={ACTIVE_TORQUE_CAP:.2f} Nm"
     )
+    print(f"[MODE] Initial controller: {control_mode.upper()}")
     print(
-        f"  m: toggle motors (ON) | t: roof tether ({'ON' if tether_enabled else 'OFF'}) | i: IMU noise ({'ON' if imu_noise_enabled else 'OFF'}) | r: reset"
+        "Keys: a=AI | c=classical | m=motors | t=tether | i=IMU | v=angle HUD | u/j/h/k/f=frame-yaw push | q/e=yaw torque | r=reset"
     )
 
-    with mujoco.viewer.launch_passive(model, data, key_callback=key_callback) as viewer:
-        viewer.cam.distance = 2.6
-        viewer.cam.elevation = -16.0
+    try:
+        with mujoco.viewer.launch_passive(model, data, key_callback=key_callback) as viewer:
+            viewer.cam.distance = 2.6
+            viewer.cam.elevation = -16.0
 
-        while viewer.is_running():
-            step_start = time.perf_counter()
-            now = data.time
-            now_wall = time.perf_counter()
+            while viewer.is_running():
+                step_start = time.perf_counter()
+                now = data.time
+                now_wall = time.perf_counter()
 
-            while not picker_queue.empty():
-                msg, _ = picker_queue.get_nowait()
-                if msg == "PICK_MODEL":
-                    init_dir = policy_path.parent if policy_path is not None else SCRIPT_DIR
-                    chosen = choose_model_file(init_dir)
-                    if chosen is not None:
-                        load_selected_model(chosen)
+                while not picker_queue.empty():
+                    msg, _ = picker_queue.get_nowait()
+                    if msg == "PICK_MODEL":
+                        init_dir = policy_path.parent if policy_path is not None else SCRIPT_DIR
+                        chosen = choose_model_file(init_dir)
+                        if chosen is not None:
+                            load_selected_model(chosen)
 
-            while not cmd_queue.empty():
-                cmd = cmd_queue.get_nowait()
-                if not cmd:
-                    continue
-                parts = cmd.lower().split()
-                if parts[0] == "cmd" and len(parts) == 4:
-                    try:
-                        cmd_vx, cmd_vy, cmd_wz = float(parts[1]), float(parts[2]), float(parts[3])
-                        print(f"[CMD] Target set: vx={cmd_vx:.2f} m/s, vy={cmd_vy:.2f} m/s, wz={cmd_wz:.2f} rad/s")
-                    except ValueError:
-                        print("[CMD] Usage: cmd <vx> <vy> <wz>")
-                elif parts[0] == "stop":
-                    pulse_tau[:] = 0.0
-                    pulse_end_time = 0.0
-                    cmd_vx = cmd_vy = cmd_wz = 0.0
-                    print("[CMD] Stopped motor pulse & zeroed velocity/yaw commands.")
-                elif parts[0] == "pick":
-                    init_dir = policy_path.parent if policy_path is not None else SCRIPT_DIR
-                    chosen = choose_model_file(init_dir)
-                    if chosen is not None:
-                        load_selected_model(chosen)
-                elif parts[0] == "m" and len(parts) == 4:
-                    try:
-                        taus = np.array([float(parts[1]), float(parts[2]), float(parts[3])], dtype=np.float64)
-                        pulse_tau[:] = apply_motor_limits(taus, wheel_omegas)
-                        pulse_end_time = now + PULSE_DURATION
-                        motors_enabled = True
-                        print(f"[CMD] Motor pulse {pulse_tau} Nm for {PULSE_DURATION}s")
-                    except ValueError:
-                        print("[CMD] Usage: m <t0> <t1> <t2>")
-                elif parts[0] == "p":
-                    paused = not paused
-                elif parts[0] == "step":
-                    paused = True
-                    single_step_requested = True
-                elif parts[0] == "speed" and len(parts) == 2:
-                    try:
-                        set_speed_value(float(parts[1]))
-                    except ValueError:
-                        print("[CMD] Usage: speed <multiplier>")
-                elif parts[0] == "a" and ai_policy is not None:
-                    ai_enabled = not ai_enabled
-                    if ai_enabled:
-                        balance_enabled = False
-                elif parts[0] == "b":
-                    balance_enabled = not balance_enabled
-                    if balance_enabled:
-                        ai_enabled = False
-                elif parts[0] == "t":
-                    tether_enabled = not tether_enabled
-                    set_tether_state(model, tether_id, tether_enabled)
-                elif parts[0] == "i":
-                    imu_noise_enabled = not imu_noise_enabled
-                elif parts[0] == "r":
-                    reset_sim_state()
+                while not cmd_queue.empty():
+                    cmd = cmd_queue.get_nowait()
+                    if not cmd:
+                        continue
+                    parts = cmd.lower().split()
+                    if parts[0] == "cmd" and len(parts) == 4:
+                        try:
+                            cmd_vx, cmd_vy, cmd_wz = float(parts[1]), float(parts[2]), float(parts[3])
+                            print(f"[CMD] Target set: vx={cmd_vx:.2f}, vy={cmd_vy:.2f}, wz={cmd_wz:.2f}")
+                        except ValueError:
+                            print("[CMD] Usage: cmd <vx> <vy> <wz>")
+                    elif parts[0] == "hud":
+                        hud_enabled = not hud_enabled
+                        print(f"[HUD] Angle telemetry printout: {'ON' if hud_enabled else 'OFF'}")
+                    elif parts[0] == "mode" and len(parts) == 2 and parts[1] in ("off", "ai", "classical"):
+                        if parts[1] == "ai" and ai_policy is None:
+                            print("[AI] No PPO model loaded.")
+                        else:
+                            control_mode = parts[1]
+                            motors_enabled = control_mode != "off"
+                            if control_mode == "classical":
+                                R_f = data.xmat[frame_id].reshape(3, 3)
+                                classical_ctrl.reset(math.atan2(R_f[1, 0], R_f[0, 0]))
+                            seed_stackers_from_current_state()
+                            telem.clear()
+                            print(f"[MODE] Controller: {control_mode.upper()}")
+                    elif parts[0] == "stop":
+                        pulse_tau[:] = 0.0
+                        pulse_end_time = 0.0
+                        cmd_vx = cmd_vy = cmd_wz = 0.0
+                    elif parts[0] == "pick":
+                        init_dir = policy_path.parent if policy_path is not None else SCRIPT_DIR
+                        chosen = choose_model_file(init_dir)
+                        if chosen is not None:
+                            load_selected_model(chosen)
+                    elif parts[0] == "plot":
+                        telem.plot()
+                    elif parts[0] == "m" and len(parts) == 4:
+                        try:
+                            taus = np.array([float(parts[1]), float(parts[2]), float(parts[3])], dtype=np.float64)
+                            pulse_tau[:] = apply_motor_limits(taus, wheel_omegas)
+                            pulse_end_time = now + PULSE_DURATION
+                        except ValueError:
+                            print("[CMD] Usage: m <t0> <t1> <t2>")
 
-            active_keys = {k for k, exp in held_until.items() if exp >= now_wall}
+                R_frame = data.xmat[frame_id].reshape(3, 3)
+                quat_frame = rotmat_to_quat_wxyz(R_frame)
+                z_f = R_frame[:, 2]
+                true_roll = math.atan2(z_f[1], z_f[2])
+                true_pitch = math.atan2(-z_f[0], z_f[2])
+                true_yaw = math.atan2(R_frame[1, 0], R_frame[0, 0])
+                true_omega = get_frame_omega(model, data, frame_id, frame_w_slice)
 
-            R_frame = data.xmat[frame_id].reshape(3, 3)
-            z_f = R_frame[:, 2]
-            true_roll = math.atan2(z_f[1], z_f[2])
-            true_pitch = math.atan2(-z_f[0], z_f[2])
-            true_yaw_frame = math.atan2(R_frame[1, 0], R_frame[0, 0])
-            true_w_frame = data.qvel[9:12].copy()
-            quat_frame = rotmat_to_quat_wxyz(R_frame)
-
-            if imu_noise_enabled:
-                noisy_angles, noisy_rates = imu_sim.step(
-                    np.array([true_roll, true_pitch, true_yaw_frame], dtype=np.float64),
-                    true_w_frame,
-                    dt=model.opt.timestep,
-                )
-                roll, pitch, yaw_frame = float(noisy_angles[0]), float(noisy_angles[1]), float(noisy_angles[2])
-                w_frame = noisy_rates
-            else:
-                roll, pitch, yaw_frame = true_roll, true_pitch, true_yaw_frame
-                w_frame = true_w_frame
-
-            r_world = (R_frame @ r_local.T).T
-            d_world = (R_frame @ d_local.T).T
-            a_world = (R_frame @ a_local.T).T
-
-            p_ball = data.xpos[ball_id]
-            p_frame = data.xpos[frame_id]
-            contacts_world = p_ball[None, :] + r_world
-
-            advance_sim = (not paused) or single_step_requested
-            single_step_requested = False
-
-            if advance_sim:
-                if "q" in active_keys:
-                    yaw += YAW_RATE * model.opt.timestep
-                if "e" in active_keys:
-                    yaw -= YAW_RATE * model.opt.timestep
-
-            dir_local = np.zeros(3, dtype=np.float64)
-            if "u" in active_keys:
-                dir_local[0] -= 1.0
-            if "j" in active_keys:
-                dir_local[0] += 1.0
-            if "h" in active_keys:
-                dir_local[1] -= 1.0
-            if "k" in active_keys:
-                dir_local[1] += 1.0
-            if "f" in active_keys:
-                dir_local[0] += 1.0
-
-            push_dir_world = np.zeros(3, dtype=np.float64)
-            if np.linalg.norm(dir_local) > 0:
-                dir_local /= np.linalg.norm(dir_local)
-                R_heading = yaw_rot_z(yaw_frame if abs(yaw_frame) > 1e-4 else yaw)
-                push_dir_world = R_heading @ dir_local
-
-            for key_ch, (wheel_idx, push_sign) in WHEEL_PUSH_KEY_MAP.items():
-                if key_ch in active_keys:
-                    push_dir_world += push_sign * d_world[wheel_idx]
-
-            push_dir_world[2] = 0.0
-            f_chair_push_world = np.zeros(3, dtype=np.float64)
-            push_dir_norm = float(np.linalg.norm(push_dir_world))
-            if push_dir_norm > 0.0:
-                f_chair_push_world = KEY_PUSH_FORCE * push_dir_world / push_dir_norm
-
-            tau_z_yaw_key = 0.0
-            if "q" in active_keys:
-                tau_z_yaw_key += KEY_YAW_TORQUE
-            if "e" in active_keys:
-                tau_z_yaw_key -= KEY_YAW_TORQUE
-
-            active_tau = np.zeros(3, dtype=np.float64)
-            if motors_enabled:
-                if now <= pulse_end_time:
-                    active_tau = apply_motor_limits(pulse_tau, wheel_omegas)
-                elif ai_enabled and ai_policy is not None:
-                    ball_vel = data.qvel[0:3]
-                    expected_dim = ai_policy.observation_space.shape[0]
-                    obs = build_ai_obs(
-                        expected_dim=expected_dim,
-                        quat_frame=quat_frame,
-                        roll=roll,
-                        pitch=pitch,
-                        yaw_frame=yaw_frame,
-                        w_frame=w_frame,
-                        wheel_omegas=wheel_omegas,
-                        p_ball=p_ball,
-                        ball_vel=ball_vel,
-                        prev_tau=prev_tau,
-                        cmd_vx=cmd_vx,
-                        cmd_vy=cmd_vy,
-                        cmd_wz=cmd_wz,
-                        torque_scale=policy_torque_scale,
+                if imu_noise_enabled:
+                    _, meas_omega = imu_sim.step(
+                        np.array([true_roll, true_pitch, true_yaw]),
+                        true_omega,
+                        dt=model.opt.timestep,
                     )
-                    action, _ = ai_policy.predict(obs, deterministic=True)
-                    raw_tau = np.clip(np.asarray(action, dtype=np.float64), -1.0, 1.0) * policy_torque_scale
-                    if abs(tau_z_yaw_key) > 0.0:
-                        yaw_trim = solve_wheel_torques_from_wrench(
-                            np.zeros(2, dtype=np.float64),
-                            tau_z_yaw_key,
-                            r_world,
-                            d_world,
-                            min(CONT_MOTOR_TORQUE, ACTIVE_TORQUE_CAP),
-                        )
-                        raw_tau = raw_tau + yaw_trim
-                    active_tau = apply_motor_limits(raw_tau, wheel_omegas)
-                elif balance_enabled:
-                    raw_tau = compute_balance_torques(data, ball_id, roll, pitch, w_frame, r_world, d_world)
-                    if abs(tau_z_yaw_key) > 0.0:
-                        yaw_trim = solve_wheel_torques_from_wrench(
-                            np.zeros(2, dtype=np.float64),
-                            tau_z_yaw_key,
-                            r_world,
-                            d_world,
-                            min(CONT_MOTOR_TORQUE, ACTIVE_TORQUE_CAP),
-                        )
-                        raw_tau = raw_tau + yaw_trim
-                    active_tau = apply_motor_limits(raw_tau, wheel_omegas)
-                elif abs(tau_z_yaw_key) > 0.0:
-                    raw_tau = solve_wheel_torques_from_wrench(
-                        np.zeros(2, dtype=np.float64),
-                        tau_z_yaw_key,
-                        r_world,
+                else:
+                    meas_omega = true_omega
+
+                active_keys = [k for k, exp in held_until.items() if exp > now_wall]
+
+                # Build horizontal pushes in the frame's yaw-aligned coordinate system
+                f_push_frame = np.zeros(3, dtype=np.float64)
+                yaw_tau_cmd = 0.0
+                for k in active_keys:
+                    if k == "u":
+                        f_push_frame[0] += KEY_PUSH_FORCE   # frame +X (forward)
+                    elif k == "j":
+                        f_push_frame[0] -= KEY_PUSH_FORCE   # frame -X (backward)
+                    elif k == "h":
+                        f_push_frame[1] += KEY_PUSH_FORCE   # frame +Y (left)
+                    elif k == "k":
+                        f_push_frame[1] -= KEY_PUSH_FORCE   # frame -Y (right)
+                    elif k == "f":
+                        f_push_frame[0] += KEY_PUSH_FORCE   # forward
+                    elif k == "q":
+                        yaw_tau_cmd += KEY_YAW_TORQUE
+                    elif k == "e":
+                        yaw_tau_cmd -= KEY_YAW_TORQUE
+
+                f_chair_push_world = yaw_rot_z(true_yaw) @ f_push_frame
+
+                r_world = (R_frame @ r_local.T).T
+                d_world = (R_frame @ d_local.T).T
+                a_world = (R_frame @ a_local.T).T
+
+                should_step = (not paused) or single_step_requested
+                single_step_requested = False
+
+                active_tau = np.zeros(3, dtype=np.float64)
+                forces_on_ball = np.zeros((3, 3), dtype=np.float64)
+
+                if should_step:
+                    substeps = max(1, int(round(4 * time_scale)))
+                    for _ in range(substeps):
+                        if not motors_enabled or control_mode == "off":
+                            active_tau = np.zeros(3, dtype=np.float64)
+                        elif control_mode == "ai" and ai_policy is not None:
+                            obs = build_ai_obs(
+                                int(ai_policy.observation_space.shape[0]),
+                                stacker12,
+                                stacker13,
+                                R_frame,
+                                quat_frame,
+                                true_roll,
+                                true_pitch,
+                                true_yaw,
+                                meas_omega,
+                                wheel_omegas,
+                                data.xpos[ball_id],
+                                data.qvel[0:3],
+                                prev_tau,
+                                cmd_vx,
+                                cmd_vy,
+                                cmd_wz,
+                                torque_scale=policy_torque_scale,
+                            )
+                            action, _ = ai_policy.predict(obs, deterministic=True)
+                            tau_cmd = np.clip(np.asarray(action, dtype=np.float64), -1.0, 1.0) * policy_torque_scale
+                            active_tau = apply_motor_limits(tau_cmd, wheel_omegas, ACTIVE_TORQUE_CAP)
+                        elif control_mode == "classical":
+                            tau_cmd = classical_ctrl.compute_torques(
+                                R_frame=R_frame,
+                                w_body=meas_omega,
+                                wheel_omegas=wheel_omegas,
+                                r_world=r_world,
+                                d_world=d_world,
+                                r_local=r_local,
+                                d_local=d_local,
+                                dt=model.opt.timestep,
+                                torque_cap=ACTIVE_TORQUE_CAP,
+                                cmd_wz=cmd_wz,
+                            )
+                            active_tau = apply_motor_limits(tau_cmd, wheel_omegas, ACTIVE_TORQUE_CAP)
+                        elif now < pulse_end_time:
+                            active_tau = apply_motor_limits(pulse_tau, wheel_omegas, ACTIVE_TORQUE_CAP)
+                        else:
+                            active_tau = np.zeros(3, dtype=np.float64)
+
+                        prev_tau = active_tau.copy()
+
+                        p_ball = data.xpos[ball_id]
+                        p_frame = data.xpos[frame_id]
+                        contacts_world = p_ball[None, :] + r_world
+
+                        data.xfrc_applied[:] = 0.0
+                        data.qfrc_applied[:] = 0.0
+
+                        if model.nv >= 6:
+                            data.qfrc_applied[0:3] -= LINEAR_DAMPING * data.qvel[0:3]
+                            data.qfrc_applied[3:6] -= ANGULAR_DAMPING * data.qvel[3:6]
+                        if frame_w_slice is not None:
+                            data.qfrc_applied[frame_w_slice] -= ANGULAR_DAMPING * data.qvel[frame_w_slice]
+
+                        if np.linalg.norm(f_chair_push_world) > 0.0 or abs(yaw_tau_cmd) > 0.0:
+                            p_top = p_frame + np.array([0.0, 0.0, CHAIR_PUSH_HEIGHT], dtype=np.float64)
+                            tau_yaw_vec = np.array([0.0, 0.0, yaw_tau_cmd], dtype=np.float64)
+                            mujoco.mj_applyFT(
+                                model, data, f_chair_push_world, tau_yaw_vec,
+                                p_top, frame_id, data.qfrc_applied,
+                            )
+
+                        v_ball_lin = data.qvel[0:3] if model.nv >= 3 else zero3
+                        w_ball = data.qvel[3:6] if model.nv >= 6 else zero3
+                        w_frame = get_frame_omega(model, data, frame_id, frame_w_slice)
+
+                        for i in range(3):
+                            r_b = contacts_world[i] - p_ball
+                            r_f = contacts_world[i] - p_frame
+                            v_rel = (v_ball_lin + np.cross(w_ball, r_b)) - np.cross(w_frame, r_f)
+
+                            v_drive = float(np.dot(v_rel, d_world[i]))
+                            v_lat_vec = (
+                                v_rel
+                                - v_drive * d_world[i]
+                                - float(np.dot(v_rel, a_world[i])) * a_world[i]
+                            )
+
+                            target_spin = v_drive / WHEEL_RADIUS
+                            wheel_torque = active_tau[i] - WHEEL_SPIN_DAMPING * (
+                                wheel_omegas[i] - target_spin
+                            )
+                            wheel_omegas[i] += (wheel_torque / WHEEL_INERTIA) * model.opt.timestep
+                            wheel_angles[i] += wheel_omegas[i] * model.opt.timestep
+
+                            f_total_ball = (
+                                (active_tau[i] / WHEEL_RADIUS) * d_world[i]
+                                - B_DRIVE * v_drive * d_world[i]
+                                - B_ROLLER * v_lat_vec
+                            )
+                            forces_on_ball[i] = f_total_ball
+
+                            mujoco.mj_applyFT(
+                                model, data, f_total_ball, zero3,
+                                contacts_world[i], ball_id, data.qfrc_applied,
+                            )
+                            mujoco.mj_applyFT(
+                                model, data, -f_total_ball, zero3,
+                                contacts_world[i], frame_id, data.qfrc_applied,
+                            )
+
+                        mujoco.mj_step(model, data)
+
+                    telem.record(data.time, true_roll, true_pitch, data.xpos[ball_id], active_tau)
+
+                p_ball_now = data.xpos[ball_id]
+                p_frame_now = data.xpos[frame_id]
+                viewer.cam.lookat[:] = p_ball_now
+                if cam_yaw_smoothed is None:
+                    cam_yaw_smoothed = math.degrees(true_yaw)
+                else:
+                    delta = ((math.degrees(true_yaw) - cam_yaw_smoothed + 180.0) % 360.0) - 180.0
+                    cam_yaw_smoothed += 0.08 * delta
+                viewer.cam.azimuth = cam_yaw_smoothed
+
+                with viewer.lock():
+                    viewer.user_scn.ngeom = 0
+                    draw_wheel_viz(
+                        viewer.user_scn,
+                        p_ball_now[None, :] + r_world,
+                        a_world,
                         d_world,
-                        min(CONT_MOTOR_TORQUE, ACTIVE_TORQUE_CAP),
+                        forces_on_ball,
+                        wheel_angles,
                     )
-                    active_tau = apply_motor_limits(raw_tau, wheel_omegas)
+                    nose_dir_world = R_frame @ np.array([0.45, 0.0, 0.0], dtype=np.float64)
+                    draw_vector(
+                        viewer.user_scn,
+                        p_frame_now + np.array([0.0, 0.0, 0.35]),
+                        nose_dir_world,
+                        [0.1, 0.95, 0.95, 0.95],
+                        radius=0.008,
+                    )
+                    if np.linalg.norm(f_chair_push_world) > 0.0:
+                        p_top = p_frame_now + np.array([0.0, 0.0, CHAIR_PUSH_HEIGHT])
+                        draw_vector(viewer.user_scn, p_top, f_chair_push_world * 0.02, [1.0, 0.2, 0.2, 0.95], radius=0.008)
 
-            forces_on_ball = np.zeros((3, 3), dtype=np.float64)
+                if hud_enabled:
+                    maybe_log_angles_hud(
+                        now_wall,
+                        last_hud_print,
+                        data.time,
+                        true_roll,
+                        true_pitch,
+                        true_yaw,
+                        true_omega,
+                        p_ball_now,
+                        active_tau,
+                        control_mode,
+                    )
 
-            if advance_sim:
-                prev_tau = active_tau.copy()
-                telem.record(now, true_roll, true_pitch, p_ball, active_tau)
-
-                data.xfrc_applied[:] = 0.0
-                data.qfrc_applied[:] = 0.0
-
-                if data.qvel.shape[0] >= 12:
-                    data.qfrc_applied[0:3] -= LINEAR_DAMPING * data.qvel[0:3]
-                    data.qfrc_applied[3:6] -= ANGULAR_DAMPING * data.qvel[3:6]
-                    data.qfrc_applied[6:9] -= LINEAR_DAMPING * data.qvel[6:9]
-                    data.qfrc_applied[9:12] -= ANGULAR_DAMPING * data.qvel[9:12]
-
-                if np.linalg.norm(f_chair_push_world) > 0.0:
-                    p_chair_top = p_frame + np.array([0.0, 0.0, CHAIR_PUSH_HEIGHT], dtype=np.float64)
-                    mujoco.mj_applyFT(model, data, f_chair_push_world, zero3, p_chair_top, frame_id, data.qfrc_applied)
-
-                v_ball_lin = data.qvel[0:3]
-                w_ball = data.qvel[3:6]
-                v_frame_lin = data.qvel[6:9]
-                w_frame_true = data.qvel[9:12]
-
-                for i in range(3):
-                    r_b = contacts_world[i] - p_ball
-                    r_f = contacts_world[i] - p_frame
-
-                    v_b_pt = v_ball_lin + np.cross(w_ball, r_b)
-                    v_f_pt = v_frame_lin + np.cross(w_frame_true, r_f)
-                    v_rel = v_b_pt - v_f_pt
-
-                    v_drive = float(np.dot(v_rel, d_world[i]))
-                    v_lat_vec = v_rel - v_drive * d_world[i] - float(np.dot(v_rel, a_world[i])) * a_world[i]
-
-                    target_spin_rate = v_drive / WHEEL_RADIUS
-                    wheel_torque = active_tau[i] - WHEEL_SPIN_DAMPING * (wheel_omegas[i] - target_spin_rate)
-                    wheel_omegas[i] += (wheel_torque / WHEEL_INERTIA) * model.opt.timestep
-                    wheel_angles[i] = (wheel_angles[i] + wheel_omegas[i] * model.opt.timestep) % (2.0 * math.pi)
-
-                    f_drive = (active_tau[i] / WHEEL_RADIUS) * d_world[i]
-                    f_drag = -B_DRIVE * v_drive * d_world[i] - B_ROLLER * v_lat_vec
-                    f_total_ball = f_drive + f_drag
-                    forces_on_ball[i] = f_total_ball
-
-                    mujoco.mj_applyFT(model, data, f_total_ball, zero3, contacts_world[i], ball_id, data.qfrc_applied)
-                    mujoco.mj_applyFT(model, data, -f_total_ball, zero3, contacts_world[i], frame_id, data.qfrc_applied)
-
-                mujoco.mj_step(model, data)
-
-            desired_cam_az = wrap_angle_deg(math.degrees(true_yaw_frame) + 180.0)
-            if cam_yaw_smoothed is None:
-                cam_yaw_smoothed = desired_cam_az
-            else:
-                diff = wrap_angle_deg(desired_cam_az - cam_yaw_smoothed)
-                cam_yaw_smoothed = wrap_angle_deg(cam_yaw_smoothed + 0.08 * diff)
-
-            viewer.cam.azimuth = cam_yaw_smoothed
-            viewer.cam.lookat[:] = p_ball + np.array([0.0, 0.0, 0.25], dtype=np.float64)
-
-            viewer.user_scn.ngeom = 0
-            draw_wheel_viz(viewer.user_scn, contacts_world, a_world, d_world, forces_on_ball, wheel_angles)
-            viewer.sync()
-
-            elapsed = time.perf_counter() - step_start
-            target_wall_dt = model.opt.timestep / max(time_scale, 1e-3) if not paused else model.opt.timestep
-            sleep_time = target_wall_dt - elapsed
-            if sleep_time > 0:
-                time.sleep(sleep_time)
-
-    close_picker_gui()
-    telem.plot()
+                viewer.sync()
+                elapsed = time.perf_counter() - step_start
+                dt_target = model.opt.timestep * 4
+                if elapsed < dt_target:
+                    time.sleep(dt_target - elapsed)
+    finally:
+        close_picker_gui()
 
 
 if __name__ == "__main__":
